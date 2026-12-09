@@ -1,0 +1,31 @@
+// Tang Primer 20K SoM (GW2A-LV18PG256C8/I7) on the standard Dock.
+// Pin numbers from Sipeed's examples / litex-boards sipeed_tang_primer_20k.
+
+IO_LOC "clk27" H11;
+IO_PORT "clk27" IO_TYPE=LVCMOS33 PULL_MODE=UP;
+
+// USB-UART (BL616 on the dock), FPGA TX -> PC RX
+IO_LOC "uart_tx" M11;
+IO_PORT "uart_tx" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=8;
+
+// Keys S0..S2, active low. T3/T2 sit in a 1.5 V bank.
+IO_LOC "key_n[0]" T10;
+IO_PORT "key_n[0]" IO_TYPE=LVCMOS33 PULL_MODE=UP;
+IO_LOC "key_n[1]" T3;
+IO_PORT "key_n[1]" IO_TYPE=LVCMOS15 PULL_MODE=UP;
+IO_LOC "key_n[2]" T2;
+IO_PORT "key_n[2]" IO_TYPE=LVCMOS15 PULL_MODE=UP;
+
+// LEDs, active low
+IO_LOC "led_n[0]" L16;
+IO_PORT "led_n[0]" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=8;
+IO_LOC "led_n[1]" L14;
+IO_PORT "led_n[1]" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=8;
+IO_LOC "led_n[2]" N14;
+IO_PORT "led_n[2]" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=8;
+IO_LOC "led_n[3]" N16;
+IO_PORT "led_n[3]" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=8;
+IO_LOC "led_n[4]" A13;
+IO_PORT "led_n[4]" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=8;
+IO_LOC "led_n[5]" C13;
+IO_PORT "led_n[5]" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=8;
