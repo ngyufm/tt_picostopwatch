@@ -7,9 +7,16 @@
 module tb ();
 
   // Dump the signals to a FST file. You can view it with gtkwave or surfer.
+  // Only the testbench-level pins (depth 1): the ring oscillators toggle
+  // millions of times per calibration window, and dumping their internals
+  // would produce gigabyte waveforms. Use +define+DUMP_ALL for everything.
   initial begin
     $dumpfile("tb.fst");
+`ifdef DUMP_ALL
     $dumpvars(0, tb);
+`else
+    $dumpvars(1, tb);
+`endif
     #1;
   end
 
@@ -27,8 +34,7 @@ module tb ();
   wire VGND = 1'b0;
 `endif
 
-  // Replace tt_um_example with your module name:
-  tt_um_example user_project (
+  tt_um_ngyufm_stopwatch user_project (
 
       // Include power ports for the Gate Level test:
 `ifdef GL_TEST

@@ -6,13 +6,16 @@ SIM ?= icarus
 FST ?= -fst # Use more efficient FST format
 TOPLEVEL_LANG ?= verilog
 SRC_DIR = $(PWD)/../src
-PROJECT_SOURCES = project.v
+PROJECT_SOURCES = project.v tdc_ring.v ripple_counter.v sync2.v
 
 ifneq ($(GATES),yes)
 
 # RTL simulation:
 SIM_BUILD				= sim_build/rtl
 VERILOG_SOURCES += $(addprefix $(SRC_DIR)/,$(PROJECT_SOURCES))
+# Behavioural GF180 cell models WITH delays, so the rings oscillate at a
+# realistic frequency in simulation (the PDK models have zero delay).
+VERILOG_SOURCES += $(PWD)/gf180_cells_sim.v
 
 else
 
