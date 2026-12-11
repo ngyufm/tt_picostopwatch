@@ -108,6 +108,7 @@ as the measurement.
 | uio[4]    | SPI MOSI (input) |
 | uio[5]    | SPI MISO (output) |
 | uio[6]    | MON (output): ring monitor, selected ring / 2^(MON_DIV+1); 0 when off |
+| uio[7]    | TX (output only while TX_EN=1, otherwise high-impedance): pulse/echo mode transmit pulse |
 
 | SEL | TDC mode                 | CAL mode            |
 |-----|--------------------------|---------------------|
@@ -126,7 +127,7 @@ bit5 STOP seen, bit6 CAL mode, bit7 armed.
 
 The two counters are shared between the modes, so the laps and the calibration counts come from separate runs.
 
-## Add-ons (SPI, sensor rings, ring monitor)
+## Add-ons (SPI, sensor rings, ring monitor, coarse counter, pulse/echo mode)
 
 Everything below is **off after reset**: with CS_n held high the chip behaves exactly like the pin-only design.
 
@@ -139,12 +140,17 @@ CS_n, SCK and MOSI are oversampled by `clk`, so `clk` must be running.
 | Addr      | Name     | Bits |
 |-----------|----------|------|
 | 0x00      | CFG      | [1:0] TRIM_SPI, [2] TRIM_SRC (1 = use TRIM_SPI instead of the pins), [3] CAL_SPI (OR'd with the CAL pin), [7:4] CALW: CAL window = 2^(10+min(CALW,10)) clk cycles. Reset 0x60 (2^16) |
-| 0x01      | MON      | [2:0] MON_SRC: 0 off, 1 TDC fast ring, 2 TDC slow ring, 4–7 sensor ring 0–3; [7:4] MON_DIV (max 9). Reset 0x00 |
+| 0x01      | MON      | [2:0] MON_SRC: 0 off, 1 TDC fast ring, 2 TDC slow ring, 4–7 sensor ring 0–3; [7:4] MON_DIV (values above 9 are stored as 9). Reset 0x00 |
 | 0x02      | SNS      | [1:0] SNS_A, [3:2] SNS_B, [4] SNS_EN. Reset 0x04 (A = inv, B = nor4, off) |
-| 0x07      | VERSION  | 0x02 (read only) |
+| 0x03      | TXC      | [0] TX_EN (pulse/echo mode, uio[7] = TX output), [1] TX_POL (1 = idle high, pulse low), [3:2] BLANK_UNIT: 1 / 16 / 256 / 4096 clk, [7:4] TX_W: TX pulse = 2^TX_W clk. Reset 0x00 |
+| 0x04      | BLANK    | STOP ignored until BLANK × unit clk cycles after START (TX mode: after the TX edge); 0 = off. Reset 0x00 |
+| 0x07      | VERSION  | 0x03 (read only) |
 | 0x08–0x0F | RESULT   | the 8 result bytes, same order as SEL 0–7 (read only) |
+| 0x10–0x12 | COARSE   | coarse clk counter [7:0] [15:8] [21:16] (CAL mode: the window counter, 2^N + 16 when done) |
+| 0x13      | STATUS2  | bit2 coarse overflow (≥ 2^21 clk), bit3 STOP seen (synchronised), bit4 START seen (synchronised), bit5 STOP enabled (blanking over), bit6 TX pulse active, bit7 TX mode |
 
-Like TRIM and CAL, change CFG/SNS only while ARM=1. CAL_SPI and SNS_EN are latched while ARM is high.
+Like TRIM and CAL, change CFG/SNS/TXC/BLANK only while ARM=1. CAL_SPI, SNS_EN and TX_EN are latched while ARM is
+high. CAL wins over TX_EN.
 
 ### Sensor rings (on-die temperature and supply)
 
@@ -169,6 +175,30 @@ MON_SRC selects a ring, and uio[6] outputs that ring divided by 2^(MON_DIV+1), s
 measured directly with a frequency counter or scope. Selecting a sensor ring as the source also starts it. A TDC
 ring only runs during a measurement or CAL. Don't monitor a sensor ring while you sensor-CAL with it.
 
+### Coarse counter (Nutt-style)
+
+A 22-bit counter in the `clk` domain counts clock cycles from the (synchronised) START to the (synchronised)
+STOP: `coarse ≈ interval / Tclk ± 1`, up to 2^21 cycles (~42 ms at 50 MHz, then it saturates and sets the
+overflow bit). The Vernier result alone already covers the whole interval, so this is an independent cross-check
+that tells you which clock period you are in, with an absolute scale set by your (TCXO) clock rather than by the
+ring calibration. Read it over SPI (0x10–0x12) after DONE.
+
+### Pulse/echo mode (one-wire)
+
+With TX_EN=1 the chip makes its own START: after ARM 1→0 it drives a pulse of 2^TX_W clk cycles (20 ns to
+655 µs at 50 MHz) on uio[7] and starts the slow ring on that pulse's edge internally (the START pin is ignored).
+Anything that returns an edge on the STOP pin is timed: an echo down a cable, conduit or transducer, or a
+microcontroller that answers the TX pulse. The result is `TX edge → STOP edge` plus a fixed offset (the uio[7]
+output path and the external driver/comparator), which you calibrate once with a known delay or by looping uio[7]
+straight back to STOP. The coarse counter in this mode counts from the TX edge (`coarse = interval / Tclk + 3`
+in simulation).
+
+If an echo arrives while the TX pulse is still high, the pulse ends early. Use STOP blanking to prevent that and
+to skip transducer ringing or near reflections: with BLANK ≠ 0, STOP edges are ignored until BLANK × unit clk
+cycles after the TX edge (or, without TX mode, after START). An edge right at the end of the blanking time may or
+may not be accepted. Use a clean, fast edge on STOP (an external comparator), because the STOP input is
+edge-triggered: the first accepted rising edge wins.
+
 ## How to test
 
 1. Reset. Set ARM=1, START=STOP=0, choose TRIM (start with 1).
@@ -177,7 +207,7 @@ ring only runs during a measurement or CAL. Don't monitor a sensor ring while yo
 3. **Zero offset:** ARM=0, then drive START and STOP from the *same* edge. Wait for DONE and read bytes 0–5. This
    gives the fixed path difference between the two inputs.
 4. **Measure:** ARM=1→0, apply START then STOP, wait for DONE, check status bit1 (HIT) = 1, read bytes 0–5.
-5. Optional SPI check: read address 0x07, which should return 0x02.
+5. Optional SPI check: read address 0x07, which should return 0x03.
 6. Convert:
 
 ```
@@ -194,4 +224,5 @@ drift with supply voltage and temperature (that's why it is precise, not accurat
 
 A signal source with two edges to compare (e.g. two outputs of a microcontroller, a pulse generator, or one
 signal split through cables of different lengths). The RP2040 on the Tiny Tapeout demo board can drive
-ARM/CAL/SEL and read the result bytes.
+ARM/CAL/SEL and read the result bytes. For pulse/echo measurements: a driver for the TX pulse and a fast
+comparator to turn the returning echo into a clean STOP edge.

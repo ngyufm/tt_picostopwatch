@@ -6,7 +6,8 @@
 ~50–450 ps resolution (selectable with the TRIM pins). The design uses two gated ring oscillators built from
 hand-instantiated GF180 standard cells, a phase detector, ripple lap counters and an on-chip calibration mode.
 Add-ons, all off after reset: SPI configuration registers, a bank of four sensor ring oscillators for on-die
-temperature/supply estimation, and a ring-monitor output.
+temperature/supply estimation, a ring-monitor output, a Nutt-style coarse clk counter, and a pulse/echo mode
+(TX pulse on uio[7], echo timed on STOP, with programmable STOP blanking) for one-wire measurements.
 
 - **Datasheet / theory of operation:** [docs/info.md](docs/info.md)
 - **Converting readings to picoseconds:** [sw/tdc_convert.py](sw/tdc_convert.py)

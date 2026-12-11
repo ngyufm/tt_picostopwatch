@@ -29,6 +29,8 @@ module tb ();
   wire [7:0] uo_out;
   wire [7:0] uio_out;
   wire [7:0] uio_oe;
+  wire done_o = uio_out[0];  // DONE   (convenient edge triggers for cocotb)
+  wire tx_o   = uio_out[7];  // TX pulse (pulse/echo mode)
 `ifdef GL_TEST
   wire VPWR = 1'b1;
   wire VGND = 1'b0;

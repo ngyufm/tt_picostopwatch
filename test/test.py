@@ -18,7 +18,7 @@ import sys
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles, Edge, First, Timer
+from cocotb.triggers import ClockCycles, Edge, First, RisingEdge, Timer
 from cocotb.utils import get_sim_time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sw"))
@@ -112,8 +112,13 @@ async def arm(dut, pins):
 SPI_HALF_NS = 120  # SCK half period: 4.17 MHz = clk/12, the documented maximum
 
 # SPI register addresses
-R_CFG, R_MON, R_SNS = 0x00, 0x01, 0x02
-R_VERSION, R_READOUT = 0x07, 0x08
+R_CFG, R_MON, R_SNS, R_TXC, R_BLANK = 0x00, 0x01, 0x02, 0x03, 0x04
+R_VERSION, R_READOUT, R_COARSE = 0x07, 0x08, 0x10
+VERSION = 0x03
+REG_RESET = [0x60, 0x00, 0x04, 0x00, 0x00]
+
+# status2 bits (SPI 0x13)
+ST2_OVF, ST2_STOP_S, ST2_START_S, ST2_STOP_EN, ST2_TX, ST2_MODE_TX = 2, 3, 4, 5, 6, 7
 
 
 async def spi_xfer(dut, pins, out_bytes):
@@ -202,7 +207,7 @@ async def test_reset_pins_and_idle_readout(dut):
     """After reset: correct uio_oe, DONE low, counters zero, id byte, ARM handshake."""
     pins = await reset(dut, trim=2)
 
-    assert int(dut.uio_oe.value) == 0b0110_0001, "outputs: uio[0] DONE, uio[5] MISO, uio[6] MON"
+    assert int(dut.uio_oe.value) == 0b0110_0001, "outputs: uio[0] DONE, uio[5] MISO, uio[6] MON (uio[7] TX off)"
     assert done(dut) == 0
 
     b = await read_all(dut, pins)
@@ -354,9 +359,22 @@ T_SNS_NS = [3.562, 7.138, 7.082, 5.682]  # sensor ring periods in gf180_cells_si
 async def test_spi_registers(dut):
     """Reset values, write/readback, auto-increment, trim override, version."""
     pins = await reset(dut, trim=1)
-    assert await spi_read(dut, pins, R_CFG, 3) == [0x60, 0x00, 0x04], "reset values"
-    assert await spi_read(dut, pins, R_VERSION, 1) == [0x02]
+    assert await spi_read(dut, pins, R_CFG, 5) == REG_RESET, "reset values"
+    assert await spi_read(dut, pins, R_VERSION, 1) == [VERSION]
     assert (int(dut.uio_out.value) >> 6) & 1 == 0, "monitor off after reset"
+    assert await spi_read(dut, pins, R_COARSE, 4) == [0, 0, 0, 1 << ST2_STOP_EN], "idle; BLANK=0 -> STOP enabled"
+    assert await spi_read(dut, pins, 0x05, 2) == [0, 0], "unused addresses read 0"
+    assert await spi_read(dut, pins, 0x14, 1) == [0]
+
+    # TX output: uio[7] is an output only while TX_EN = 1; idle level = TX_POL
+    await spi_write(dut, pins, R_TXC, [0x01])
+    assert int(dut.uio_oe.value) == 0b1110_0001
+    assert int(dut.tx_o.value) == 0
+    await spi_write(dut, pins, R_TXC, [0xA7, 0x5C])  # TX_W=10, unit 1, POL=1, EN; BLANK=0x5C
+    assert await spi_read(dut, pins, R_TXC, 2) == [0xA7, 0x5C]
+    assert int(dut.tx_o.value) == 1, "TX_POL=1 -> idle high"
+    await spi_write(dut, pins, R_TXC, [0x00, 0x00])
+    assert int(dut.uio_oe.value) == 0b0110_0001
 
     # parallel readout mirror: id byte follows the trim pins while TRIM_SRC = 0
     assert await spi_read(dut, pins, R_READOUT + 7, 1) == [0xA0 | 1]
@@ -425,20 +443,21 @@ async def test_spi_cal_window_and_sensor_rings(dut):
     # back to defaults: plain CAL from the pin again counts the TDC rings with 2^16
     pins.arm = 1
     pins.apply()
-    await spi_write(dut, pins, R_CFG, [0x60, 0x00, 0x04])
-    assert await spi_read(dut, pins, R_CFG, 3) == [0x60, 0x00, 0x04]
+    await spi_write(dut, pins, R_CFG, REG_RESET)
+    assert await spi_read(dut, pins, R_CFG, 5) == REG_RESET
 
 
 @cocotb.test(skip=GL)
 async def test_ring_monitor(dut):
-    """MON output = selected ring / 2^(MON_DIV+1)."""
-    pins = await reset(dut)
+    """MON output = selected ring / 2^(MON_DIV+1), every source, MON_DIV
+    clamped at 9 (/1024); sources 0 and 3 are off."""
+    pins = await reset(dut, trim=2)
 
-    async def mon_period_ns(n_edges=6):
+    async def mon_period_ns(n_edges=6, timeout_ns=20000):
         t_edges = []
         last = (int(dut.uio_out.value) >> 6) & 1
         t0 = get_sim_time("ns")
-        while len(t_edges) < n_edges and get_sim_time("ns") - t0 < 20000:
+        while len(t_edges) < n_edges and get_sim_time("ns") - t0 < timeout_ns:
             await First(Edge(dut.uio_out), Timer(1000, unit="ns"))
             v = (int(dut.uio_out.value) >> 6) & 1
             if v and not last:
@@ -447,25 +466,456 @@ async def test_ring_monitor(dut):
         assert len(t_edges) == n_edges, "monitor output not toggling"
         return (t_edges[-1] - t_edges[0]) / (n_edges - 1)
 
-    for ring, div in [(0, 3), (1, 2), (3, 0)]:
+    for ring, div in [(0, 3), (1, 2), (2, 1), (3, 0), (0, 9), (2, 15)]:
         await spi_write(dut, pins, R_MON, [div << 4 | (4 + ring)])
-        p = await mon_period_ns()
-        exp = T_SNS_NS[ring] * (1 << (div + 1))
-        dut._log.info(f"monitor sensor ring {ring} /2^{div + 1}: {p:.3f} ns (expected {exp:.3f})")
+        assert await spi_read(dut, pins, R_MON, 1) == [min(div, 9) << 4 | (4 + ring)], "MON_DIV stored clamped"
+        exp = T_SNS_NS[ring] * (1 << (min(div, 9) + 1))
+        p = await mon_period_ns(n_edges=4 if div > 5 else 6, timeout_ns=6 * exp + 2000)
+        dut._log.info(f"monitor sensor ring {ring} MON_DIV={div:2d}: {p:.3f} ns (expected {exp:.3f})")
         assert abs(p - exp) < 0.05 * exp
 
-    # TDC fast ring, seen while a CAL window runs
-    await spi_write(dut, pins, R_MON, [1 << 4 | 1])
-    pins.cal = 1
-    await arm(dut, pins)
-    p = await mon_period_ns()
-    exp = T_FAST_NS * 4
-    dut._log.info(f"monitor TDC fast ring /4: {p:.3f} ns (expected {exp:.3f})")
-    assert abs(p - exp) < 0.05 * exp
-    pins.arm = 1
-    pins.cal = 0
-    pins.apply()
+    # TDC rings, seen while a CAL window runs (trim 2)
+    for src, t_ring in [(1, T_FAST_NS), (2, T_FAST_NS + T_SLOW_EXTRA_NS[2])]:
+        await spi_write(dut, pins, R_MON, [1 << 4 | src])
+        pins.cal = 1
+        await arm(dut, pins)
+        p = await mon_period_ns()
+        exp = t_ring * 4
+        dut._log.info(f"monitor TDC {'fast' if src == 1 else 'slow'} ring /4: {p:.3f} ns (expected {exp:.3f})")
+        assert abs(p - exp) < 0.05 * exp
+        pins.arm = 1
+        pins.cal = 0
+        pins.apply()
+
+    # sources 0 (off) and 3 (unused) never toggle, even with a ring running
+    for src in (0, 3):
+        await spi_write(dut, pins, R_MON, [0 << 4 | src])
+        pins.cal = 1
+        await arm(dut, pins)
+        await ClockCycles(dut.clk, 3)
+        seen = []
+        t0 = get_sim_time("ns")
+        while get_sim_time("ns") - t0 < 3000:
+            await First(Edge(dut.uio_out), Timer(500, unit="ns"))
+            seen.append((int(dut.uio_out.value) >> 6) & 1)
+        assert not any(seen), f"MON_SRC={src} must keep uio[6] low"
+        pins.arm = 1
+        pins.cal = 0
+        pins.apply()
 
     await spi_write(dut, pins, R_MON, [0x00])
     await ClockCycles(dut.clk, 5)
     assert (int(dut.uio_out.value) >> 6) & 1 == 0
+
+
+# ----------------------------------------------------------------------------
+# Coarse counter, pulse/echo (TX) mode, STOP blanking, mode latching, ARM abort
+# ----------------------------------------------------------------------------
+
+T_CLK_PS = CLK_PERIOD_NS * 1000
+
+
+async def read_coarse(dut, pins):
+    """Coarse counter (SPI 0x10..0x12) and status2 (0x13)."""
+    b = await spi_read(dut, pins, R_COARSE, 4)
+    return le(b[:3]), b[3]
+
+
+async def wait_done_long(dut, max_ns, chunk_ns=10_000):
+    """Wait for DONE without a Python wakeup every clk cycle."""
+    t0 = get_sim_time("ns")
+    while not done(dut):
+        if get_sim_time("ns") - t0 > max_ns:
+            return False
+        await First(RisingEdge(dut.done_o), Timer(chunk_ns, unit="ns"))
+    return True
+
+
+async def stop_pulses(pins, times_ps, width_ps=40_000):
+    """Pulse STOP high for width_ps at each time (ps, relative to now)."""
+    t = 0
+    for at in sorted(times_ps):
+        assert at > t, "STOP pulses overlap"
+        await Timer(at - t, unit="ps")
+        pins.stop = 1
+        pins.apply()
+        await Timer(width_ps, unit="ps")
+        pins.stop = 0
+        pins.apply()
+        t = at + width_ps
+
+
+async def tx_run(dut, pins, echoes_ps, tx_w, blank_unit=0, blank=0, pol=0, max_ns=200_000):
+    """Pulse/echo measurement: the chip sends its TX pulse, the testbench
+    answers with STOP pulses echoes_ps after the TX edge. Returns
+    (readout, coarse, status2, list of (time_ps, active) TX edges)."""
+    pins.start = pins.stop = 0
+    pins.cal = 0
+    pins.arm = 1
+    pins.apply()
+    await spi_write(dut, pins, R_TXC, [tx_w << 4 | blank_unit << 2 | pol << 1 | 1, blank])
+    await ClockCycles(dut.clk, 5)
+    assert int(dut.tx_o.value) == pol, "TX idle level = TX_POL"
+    assert (int(dut.uio_oe.value) >> 7) & 1, "uio[7] must be an output in TX mode"
+
+    edges = []
+
+    async def watch():
+        while True:
+            await Edge(dut.tx_o)
+            edges.append((get_sim_time("ps"), int(dut.tx_o.value) ^ pol))
+
+    async def echo():
+        while True:
+            await Edge(dut.tx_o)
+            if int(dut.tx_o.value) ^ pol:
+                break
+        await stop_pulses(pins, echoes_ps)
+
+    tw = cocotb.start_soon(watch())
+    te = cocotb.start_soon(echo())
+    pins.arm = 0
+    pins.apply()
+    ok = await wait_done_long(dut, max_ns)
+    await ClockCycles(dut.clk, 5)
+    te.cancel()
+    tw.cancel()
+    assert ok, f"no DONE in TX mode (echoes {echoes_ps})"
+    r = tc.Readout.from_bytes(await read_all(dut, pins))
+    coarse, st2 = await read_coarse(dut, pins)
+    return r, coarse, st2, edges
+
+
+async def tdc_offset(dut, pins, cal):
+    """Raw TDC result for START and STOP on the same edge (the fixed offset)."""
+    r = await measure(dut, pins, 0)
+    assert r.flag("hit")
+    return tc.interval_ps(r.slow, r.fast, cal)
+
+
+def tdc_tol_ps(cal, interval_ps):
+    # 1 LSB + 1 ps, plus 10 ppm of the interval for the period calibration
+    # (counts in a 2^16 window are quantised to ~4 ppm)
+    return 1.05 * cal.lsb_ps + 1 + 10e-6 * abs(interval_ps)
+
+
+@cocotb.test(skip=GL)
+async def test_arm_aborts_cal(dut):
+    """ARM in the middle of a CAL window: everything clears, rings stop, no
+    DONE. The next CAL then runs a full, correct window, and a TDC measurement
+    after it works too."""
+    pins = await reset(dut, trim=2)
+    pins.cal = 1
+    await arm(dut, pins)
+    await ClockCycles(dut.clk, 5000)
+    assert done(dut) == 0
+    id_b = await read_byte(dut, pins, 7)
+    assert id_b & 0x04, "cal_run (id bit 2) must be high inside the window"
+    mid = tc.Readout.from_bytes(await spi_read(dut, pins, R_READOUT, 8))
+    coarse, _ = await read_coarse(dut, pins)
+    dut._log.info(f"mid-window: fast={mid.fast} slow={mid.slow} window counter={coarse}")
+    assert mid.fast > 10_000 and mid.slow > 10_000 and 5000 < coarse < 1 << 16
+
+    # abort
+    pins.arm = 1
+    pins.apply()
+    await ClockCycles(dut.clk, 5)
+    b = await read_all(dut, pins)
+    assert b[0:6] == [0] * 6, "counters must clear on ARM"
+    assert not b[6] & (1 << ST_DONE) and not b[7] & 0x04, "no DONE, cal_run low"
+    assert done(dut) == 0
+    assert (await read_coarse(dut, pins))[0] == 0
+    await ClockCycles(dut.clk, 200)
+    assert (await read_all(dut, pins))[0:6] == [0] * 6, "rings must stay stopped"
+
+    # a fresh CAL is complete and exact
+    pins.arm = 0
+    pins.apply()
+    assert await wait_done(dut, (1 << 16) + 200)
+    r = tc.Readout.from_bytes(await read_all(dut, pins))
+    coarse, _ = await read_coarse(dut, pins)
+    window_ns = (1 << 16) * CLK_PERIOD_NS
+    dut._log.info(f"re-CAL: fast={r.fast} slow={r.slow} window counter={coarse}")
+    assert r.flag("cal_mode") and r.flag("done")
+    assert abs(r.fast - window_ns / T_FAST_NS) <= 3
+    assert abs(r.slow - window_ns / (T_FAST_NS + T_SLOW_EXTRA_NS[2])) <= 3
+    assert coarse == (1 << 16) + 16, "window counter stops 16 cycles after the window"
+    cal = tc.calibrate(r.slow, r.fast, CLK_HZ)
+
+    # abort a second CAL right at the start, then go straight to TDC mode
+    pins.arm = 1
+    pins.apply()
+    await ClockCycles(dut.clk, 5)
+    pins.arm = 0
+    pins.apply()
+    await ClockCycles(dut.clk, 3)
+    pins.arm = 1
+    pins.cal = 0
+    pins.apply()
+    await ClockCycles(dut.clk, 5)
+    assert (await read_all(dut, pins))[0:6] == [0] * 6
+    off = await tdc_offset(dut, pins, cal)
+    r = await measure(dut, pins, 2345)
+    est = tc.interval_ps(r.slow, r.fast, cal) - off
+    dut._log.info(f"TDC after aborted CAL: 2345 ps -> {est:.1f} ps")
+    assert r.flag("hit") and abs(est - 2345) <= tdc_tol_ps(cal, 2345)
+
+
+@cocotb.test(skip=GL)
+async def test_coarse_counter(dut):
+    """Nutt-style coarse counter: clk cycles from START to STOP agree with the
+    interval (+-1 clk) and with the Vernier result."""
+    pins = await reset(dut, trim=1)
+    _, cal = await calibrate(dut, pins, 1)
+    pins.trim = 1
+    off = await tdc_offset(dut, pins, cal)
+
+    for delta_ps in [5_000, 1_000_000, 10_000_300, 123_456_789]:
+        r = await measure(dut, pins, delta_ps)
+        coarse, st2 = await read_coarse(dut, pins)
+        est = tc.interval_ps(r.slow, r.fast, cal) - off
+        dut._log.info(
+            f"delta={delta_ps / 1e3:12.3f} ns  coarse={coarse:7d} clk ({coarse * CLK_PERIOD_NS} ns)  "
+            f"vernier={est / 1e3:12.3f} ns  status2={st2:02x}"
+        )
+        assert r.flag("hit") and not (r.flag("ovf_fast") or r.flag("ovf_slow"))
+        assert abs(coarse - delta_ps / T_CLK_PS) <= 1.0, "coarse count off by more than 1 clk"
+        assert abs(est - delta_ps) <= tdc_tol_ps(cal, delta_ps)
+        assert st2 & (1 << ST2_START_S) and st2 & (1 << ST2_STOP_S)
+        assert st2 & (1 << ST2_STOP_EN) and not st2 & ((1 << ST2_MODE_TX) | (1 << ST2_OVF) | (1 << ST2_TX))
+
+
+@cocotb.test(skip=GL)
+async def test_tx_pulse_echo(dut):
+    """Pulse/echo mode: the TX pulse on uio[7] has width 2^TX_W clk, starts
+    the slow ring internally, and the echo on STOP is timed by both the
+    Vernier rings and the coarse counter."""
+    pins = await reset(dut, trim=1)
+    _, cal = await calibrate(dut, pins, 1)
+    pins.trim = 1
+    off = await tdc_offset(dut, pins, cal)
+
+    ks = []
+    for tx_w, d_ps, pol in [
+        (2, 500_000, 0),
+        (2, 1_234_567, 0),
+        (0, 777_777, 0),
+        (3, 2_000_013, 1),
+        (4, 5_000_000, 0),
+        (10, 30_000_123, 0),
+    ]:
+        r, coarse, st2, edges = await tx_run(dut, pins, [d_ps], tx_w, pol=pol)
+        est = tc.interval_ps(r.slow, r.fast, cal) - off
+        rise = [t for t, a in edges if a]
+        fall = [t for t, a in edges if not a]
+        assert len(rise) == 1 and len(fall) == 1, f"exactly one TX pulse, got {edges}"
+        width = fall[0] - rise[0]
+        k = coarse - d_ps / T_CLK_PS
+        ks.append(k)
+        dut._log.info(
+            f"TX_W={tx_w:2d} pol={pol} width={width / 1e3:8.1f} ns  echo {d_ps / 1e3:10.3f} ns -> "
+            f"vernier {est / 1e3:10.3f} ns, coarse {coarse} (coarse - d/Tclk = {k:+.2f})"
+        )
+        assert width == (1 << tx_w) * T_CLK_PS, "TX pulse width must be 2^TX_W clk"
+        assert r.flag("hit") and r.flag("start_seen") and r.flag("stop_seen")
+        assert abs(est - d_ps) <= tdc_tol_ps(cal, d_ps), "Vernier must time TX edge -> echo"
+        assert st2 & (1 << ST2_MODE_TX) and st2 & (1 << ST2_STOP_S) and not st2 & (1 << ST2_TX)
+    assert max(ks) - min(ks) < 1.1, f"coarse offset must be constant (+-1 clk): {ks}"
+
+    # echo arriving while the TX pulse is still high ends the pulse early
+    r, coarse, st2, edges = await tx_run(dut, pins, [500_000], tx_w=6)
+    width = edges[1][0] - edges[0][0]
+    dut._log.info(f"early echo: TX width {width / 1e3:.1f} ns (nominal {64 * CLK_PERIOD_NS} ns)")
+    assert 500_000 < width < 500_000 + 4 * T_CLK_PS and r.flag("hit")
+
+    # without TX_EN the same sequence is a normal measurement: no TX pulse, no START
+    await spi_write(dut, pins, R_TXC, [0x00])
+    await arm(dut, pins)
+    await ClockCycles(dut.clk, 50)
+    assert int(dut.tx_o.value) == 0 and (int(dut.uio_oe.value) >> 7) & 1 == 0
+    st = await read_byte(dut, pins, 6)
+    assert not st & (1 << ST_START)
+
+
+@cocotb.test(skip=GL)
+async def test_stop_blanking(dut):
+    """STOP edges are ignored until BLANK * unit clk cycles after the TX edge
+    (TX mode) or after START (external mode); BLANK = 0 disables it."""
+    pins = await reset(dut, trim=1)
+    _, cal = await calibrate(dut, pins, 1)
+    pins.trim = 1
+    off = await tdc_offset(dut, pins, cal)
+
+    echoes = [300_000, 3_000_000, 5_000_000, 8_000_000, 90_000_000]
+    ks = []
+    for unit, blank, ech, expect in [
+        (0, 0, echoes, 300_000),  # no blanking: first echo
+        (0, 50, [940_000, 1_060_000, 3_000_000], 1_060_000),  # 50 clk = 1000 ns boundary
+        (0, 100, echoes, 3_000_000),  # 2.0 us
+        (0, 255, echoes, 8_000_000),  # 5.1 us
+        (1, 7, echoes, 3_000_000),  # 7 * 16 clk = 2.24 us
+        (1, 10, echoes, 5_000_000),  # 3.2 us
+        (2, 1, echoes, 8_000_000),  # 256 clk = 5.12 us
+        (3, 1, echoes, 90_000_000),  # 4096 clk = 81.92 us
+    ]:
+        r, coarse, st2, _ = await tx_run(dut, pins, ech, tx_w=1, blank_unit=unit, blank=blank)
+        est = tc.interval_ps(r.slow, r.fast, cal) - off
+        dut._log.info(
+            f"unit {unit} BLANK {blank:3d}: blanked for {blank * 16**unit * CLK_PERIOD_NS / 1e3:7.2f} us -> "
+            f"echo at {est / 1e3:9.3f} ns (expected {expect / 1e3:.3f}), coarse {coarse}"
+        )
+        assert r.flag("hit") and abs(est - expect) <= tdc_tol_ps(cal, expect)
+        ks.append(coarse - expect / T_CLK_PS)
+        assert st2 & (1 << ST2_STOP_EN)
+    assert max(ks) - min(ks) < 1.1, f"coarse offset must be constant (+-1 clk): {ks}"
+
+    # external START: blanking counts from (synchronised) START; a STOP before
+    # START is ignored while blanking is on
+    await spi_write(dut, pins, R_TXC, [0 << 2, 100])  # TX off, unit 1 clk, 2 us
+    await arm(dut, pins)
+    t_start = 1_003_217
+    start_task = cocotb.start_soon(stop_pulses(pins, [t_start - 100_000, t_start + 300_000, t_start + 3_000_000]))
+    await Timer(t_start, unit="ps")
+    pins.start = 1
+    pins.apply()
+    assert await wait_done_long(dut, 10_000)
+    await start_task
+    r = tc.Readout.from_bytes(await read_all(dut, pins))
+    est = tc.interval_ps(r.slow, r.fast, cal) - off
+    coarse, _ = await read_coarse(dut, pins)
+    dut._log.info(f"external START, BLANK 2 us: STOP accepted at {est / 1e3:.3f} ns, coarse {coarse}")
+    assert r.flag("hit") and abs(est - 3_000_000) <= tdc_tol_ps(cal, 3_000_000)
+    assert abs(coarse - 3_000_000 / T_CLK_PS) <= 1
+    await spi_write(dut, pins, R_TXC, [0, 0])
+
+
+@cocotb.test(skip=GL)
+async def test_cal_window_lengths(dut):
+    """CALW selects a 2^(10+CALW) window, clamped at 2^20 (CALW >= 10)."""
+    pins = await reset(dut, trim=0)
+    for calw in [0, 1, 4, 9, 15]:
+        n = 10 + min(calw, 10)
+        await spi_write(dut, pins, R_CFG, [calw << 4 | 0x08])  # CAL_SPI
+        await arm(dut, pins)
+        assert await wait_done_long(dut, (1 << n) * CLK_PERIOD_NS + 10_000)
+        r = tc.Readout.from_bytes(await read_all(dut, pins))
+        coarse, _ = await read_coarse(dut, pins)
+        window_ns = (1 << n) * CLK_PERIOD_NS
+        exp_f, exp_s = window_ns / T_FAST_NS, window_ns / (T_FAST_NS + T_SLOW_EXTRA_NS[0])
+        dut._log.info(f"CALW={calw:2d}: window 2^{n}, counter={coarse}, fast={r.fast} (~{exp_f:.0f}) slow={r.slow} (~{exp_s:.0f})")
+        assert coarse == (1 << n) + 16
+        assert abs(r.fast - exp_f) <= 3 and abs(r.slow - exp_s) <= 3
+        assert r.flag("cal_mode") and r.flag("done") and not r.flag("hit")
+    pins.arm = 1
+    pins.apply()
+    await spi_write(dut, pins, R_CFG, [0x60])
+
+
+@cocotb.test(skip=GL)
+async def test_trim_override_and_mode_latching(dut):
+    """TRIM_SRC/TRIM_SPI change the rings; CAL (pin or SPI) and TX_EN are
+    only taken while ARM is high; CAL wins over TX."""
+    pins = await reset(dut, trim=0)
+    window_ns = (1 << 10) * CLK_PERIOD_NS
+
+    async def cal_counts():
+        await arm(dut, pins)
+        assert await wait_done(dut, (1 << 10) + 100)
+        return tc.Readout.from_bytes(await read_all(dut, pins))
+
+    # TRIM_SPI=3 overrides the pins (trim 0)
+    await spi_write(dut, pins, R_CFG, [0x0F])  # CALW=0, CAL_SPI, TRIM_SRC, TRIM_SPI=3
+    r = await cal_counts()
+    dut._log.info(f"TRIM_SPI=3: slow={r.slow} id={r.id:02x}")
+    assert r.trim == 3 and abs(r.slow - window_ns / (T_FAST_NS + T_SLOW_EXTRA_NS[3])) <= 3
+    # TRIM_SRC=0: the pins rule again
+    pins.trim = 1
+    await spi_write(dut, pins, R_CFG, [0x0A])  # TRIM_SPI=2 but TRIM_SRC=0
+    r = await cal_counts()
+    assert r.trim == 1 and abs(r.slow - window_ns / (T_FAST_NS + T_SLOW_EXTRA_NS[1])) <= 3
+
+    # CAL pin raised while armed in TDC mode: ignored until the next ARM
+    await spi_write(dut, pins, R_CFG, [0x00])  # CALW=0, nothing else
+    pins.cal = 0
+    await arm(dut, pins)
+    pins.cal = 1
+    pins.apply()
+    await ClockCycles(dut.clk, 20)
+    st = await read_byte(dut, pins, 6)
+    assert not st & (1 << ST_CAL) and not (await read_byte(dut, pins, 7)) & 0x04
+    # ... and CAL_SPI written while armed: also ignored
+    await spi_write(dut, pins, R_CFG, [0x08])
+    st = await read_byte(dut, pins, 6)
+    assert not st & (1 << ST_CAL)
+    # the armed TDC measurement still works
+    await Timer(1111, unit="ps")
+    pins.start = 1
+    pins.apply()
+    await Timer(3000, unit="ps")
+    pins.stop = 1
+    pins.apply()
+    assert await wait_done(dut, 2000)
+    r = tc.Readout.from_bytes(await read_all(dut, pins))
+    assert r.flag("hit") and not r.flag("cal_mode")
+
+    # CAL pin dropped while armed in CAL mode: the window still completes
+    await spi_write(dut, pins, R_CFG, [0x00])  # CALW=0 (2^10), CAL from the pin only
+    pins.cal = 1
+    await arm(dut, pins)
+    await ClockCycles(dut.clk, 100)
+    pins.cal = 0
+    pins.apply()
+    assert await wait_done(dut, (1 << 10) + 100)
+    r = tc.Readout.from_bytes(await read_all(dut, pins))
+    assert r.flag("cal_mode") and abs(r.fast - window_ns / T_FAST_NS) <= 3
+
+    # TX_EN together with CAL: CAL wins, no TX pulse
+    await spi_write(dut, pins, R_TXC, [0x01])
+    await spi_write(dut, pins, R_CFG, [0x08])
+    pins.arm = 1
+    pins.apply()
+    await ClockCycles(dut.clk, 5)
+    tx_edges = []
+
+    async def watch():
+        while True:
+            await Edge(dut.tx_o)
+            tx_edges.append(get_sim_time("ns"))
+
+    tw = cocotb.start_soon(watch())
+    pins.arm = 0
+    pins.apply()
+    assert await wait_done(dut, (1 << 10) + 100)
+    tw.cancel()
+    r = tc.Readout.from_bytes(await read_all(dut, pins))
+    _, st2 = await read_coarse(dut, pins)
+    assert r.flag("cal_mode") and not tx_edges and not st2 & (1 << ST2_MODE_TX)
+    pins.arm = 1
+    pins.apply()
+    await spi_write(dut, pins, R_CFG, REG_RESET)
+
+
+@cocotb.test(skip=GL)
+async def test_long_interval_overflows(dut):
+    """START without STOP for > 2^23 slow laps (~46 ms): the chip gives up
+    with ovf_slow + DONE; the coarse counter saturates at 2^21 clk."""
+    pins = await reset(dut, trim=0)
+    await arm(dut, pins)
+    pins.start = 1
+    pins.apply()
+    await ClockCycles(dut.clk, 1000)
+    c1, st2 = await read_coarse(dut, pins)
+    await ClockCycles(dut.clk, 1000)
+    c2, _ = await read_coarse(dut, pins)
+    assert st2 & (1 << ST2_START_S) and not st2 & (1 << ST2_STOP_S)
+    assert c2 > c1 > 1000, "coarse counter runs after START"
+    t0 = get_sim_time("ns")
+    assert await wait_done_long(dut, 60_000_000, chunk_ns=1_000_000), "no overflow DONE"
+    r = tc.Readout.from_bytes(await read_all(dut, pins))
+    coarse, st2 = await read_coarse(dut, pins)
+    t_ms = get_sim_time("ns") / 1e6
+    dut._log.info(f"overflow after ~{t_ms:.1f} ms sim time: slow={r.slow} fast={r.fast} {r.flags()} coarse={coarse} st2={st2:02x}")
+    assert r.flag("ovf_slow") and r.flag("done") and not r.flag("hit") and not r.flag("ovf_fast")
+    assert r.slow == 1 << 23 and r.fast == 0
+    assert coarse == 1 << 21 and st2 & (1 << ST2_OVF)
+    assert get_sim_time("ns") - t0 > 40_000_000

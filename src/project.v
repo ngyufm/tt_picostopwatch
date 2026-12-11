@@ -30,6 +30,13 @@
  *     (instead of the TDC rings) over the CAL window -> on-die temperature
  *     and supply estimate.
  *   - Ring monitor output (uio[6]): any ring divided by 2^1..2^10.
+ *   - Coarse clk counter (Nutt-style): counts clk cycles from START to STOP
+ *     (22 bits, 20 ns steps, up to ~42 ms) as an independent coarse result
+ *     next to the Vernier rings.
+ *   - Pulse/echo mode (uio[7]): the chip itself sends a TX pulse (internal
+ *     START) and times the echo on the STOP pin: one-wire measurements down a
+ *     cable, conduit or transducer. Optional STOP blanking hides early echoes
+ *     / ringing for a programmable time.
  *
  * Clock domains:
  *   clk          : control, synchronisers, SPI, calibration window, DONE
@@ -56,12 +63,12 @@ module tt_um_ngyufm_stopwatch (
   // Parameters
   // ------------------------------------------------------------------
   localparam CNT_W      = 24;  // width of each ring's ripple counter
-  localparam CALC_W     = 21;  // calibration window counter (max 2^20 + 15)
+  localparam CALC_W     = 22;  // CAL window (max 2^20 + 15) / coarse counter (sat. at 2^21)
   localparam FAST_OVF_B = 12;  // no catch-up after 2^12 fast laps -> give up
   localparam SLOW_OVF_B = 23;  // interval > 2^23 slow laps (~45 ms) -> give up
   localparam MON_W      = 10;  // ring monitor divider: /2 .. /1024
   localparam [3:0] ID_NIBBLE = 4'hA;
-  localparam [7:0] VERSION   = 8'h02;
+  localparam [7:0] VERSION   = 8'h03;
 
   // ------------------------------------------------------------------
   // Pin map
@@ -77,6 +84,7 @@ module tt_um_ngyufm_stopwatch (
   wire       spi_mosi = uio_in[4];
   wire       spi_miso;             // -> uio[5]
   wire       mon_out;              // -> uio[6]
+  wire       tx_out;               // -> uio[7] (output only when TX_EN = 1)
 
   // ------------------------------------------------------------------
   // Reset synchroniser: rst_n asserts asynchronously, but is released
@@ -99,10 +107,16 @@ module tt_um_ngyufm_stopwatch (
   //              [3] CAL_SPI (OR'd with the CAL pin)  [7:4] CALW
   //              CAL window = 2^(10 + min(CALW,10)) clk cycles; reset CALW=6 -> 2^16
   //   0x01 MON : [2:0] MON_SRC (0 off, 1 TDC fast, 2 TDC slow, 4..7 sensor ring 0..3)
-  //              [7:4] MON_DIV (uio[6] = ring / 2^(MON_DIV+1), MON_DIV capped at 9)
+  //              [7:4] MON_DIV (uio[6] = ring / 2^(MON_DIV+1); values > 9 are stored as 9)
   //   0x02 SNS : [1:0] SNS_A  [3:2] SNS_B  [4] SNS_EN
   //              SNS_EN=1: CAL counts sensor ring A (in the "fast" counter) and
   //              sensor ring B (in the "slow" counter); the TDC rings stay off.
+  //   0x03 TXC : [0] TX_EN (pulse/echo mode, uio[7] becomes the TX output)
+  //              [1] TX_POL (1 = idle high, pulse low)
+  //              [3:2] BLANK_UNIT: 1, 16, 256, 4096 clk cycles
+  //              [7:4] TX_W: TX pulse width = 2^TX_W clk cycles
+  //   0x04 BLANK: STOP is ignored until BLANK * unit clk cycles after START
+  //              (TX mode: after the TX edge). 0 = no blanking.
   // ------------------------------------------------------------------
   wire       spi_wr;
   wire [6:0] spi_addr;
@@ -112,16 +126,24 @@ module tt_um_ngyufm_stopwatch (
   reg [7:0] r_cfg;
   reg [6:0] r_mon;  // {MON_DIV, MON_SRC}
   reg [4:0] r_sns;
+  reg [7:0] r_txc;
+  reg [7:0] r_blank;
   always @(posedge clk or negedge rst_n_s)
     if (!rst_n_s) begin
-      r_cfg <= 8'h60;
-      r_mon <= 7'h00;
-      r_sns <= 5'h04;  // A = inv ring, B = nor4 ring, sensor mode off
+      r_cfg   <= 8'h60;
+      r_mon   <= 7'h00;
+      r_sns   <= 5'h04;  // A = inv ring, B = nor4 ring, sensor mode off
+      r_txc   <= 8'h00;
+      r_blank <= 8'h00;
     end else if (spi_wr) begin
       case (spi_addr)
-        7'h00: r_cfg <= spi_wdata;
-        7'h01: r_mon <= {spi_wdata[7:4], spi_wdata[2:0]};
-        7'h02: r_sns <= spi_wdata[4:0];
+        7'h00: r_cfg   <= spi_wdata;
+        // MON_DIV clamped to 9 here (not after the register) to keep the
+        // comparator out of the register -> mux -> uio[6] output path
+        7'h01: r_mon   <= {(spi_wdata[7:4] > 4'd9) ? 4'd9 : spi_wdata[7:4], spi_wdata[2:0]};
+        7'h02: r_sns   <= spi_wdata[4:0];
+        7'h03: r_txc   <= spi_wdata;
+        7'h04: r_blank <= spi_wdata;
         default: ;
       endcase
     end
@@ -130,10 +152,15 @@ module tt_um_ngyufm_stopwatch (
   wire       cal_spi  = r_cfg[3];
   wire [3:0] calw     = (r_cfg[7:4] > 4'd10) ? 4'd10 : r_cfg[7:4];
   wire [2:0] mon_src  = r_mon[2:0];
-  wire [3:0] mon_div  = (r_mon[6:3] > 4'd9) ? 4'd9 : r_mon[6:3];
+  wire [3:0] mon_div  = r_mon[6:3];  // already clamped to 0..9
   wire [1:0] sns_a    = r_sns[1:0];
   wire [1:0] sns_b    = r_sns[3:2];
   wire       sns_en   = r_sns[4];
+  wire       tx_en    = r_txc[0];
+  wire       tx_pol   = r_txc[1];
+  wire [1:0] blank_u  = r_txc[3:2];
+  wire [3:0] tx_w     = r_txc[7:4];
+  wire       blank_0  = (r_blank == 8'd0);
 
   spi_slave u_spi (
       .clk(clk), .rst_n(rst_n_s),
@@ -144,12 +171,15 @@ module tt_um_ngyufm_stopwatch (
   // ------------------------------------------------------------------
   // clk domain: synchronisers for everything coming in asynchronously
   // ------------------------------------------------------------------
-  wire arm_s, cal_s, tdc_done_s;
+  wire arm_s, cal_s, tdc_done_s, start_s, stop_s;
   wire tdc_done_raw;  // from the ring domain (see below)
+  reg  start_seen, stop_seen;  // ring domain (see below)
 
   sync2 u_sync_arm  (.clk(clk), .rst_n(rst_n_s), .d(arm_in),       .q(arm_s));
   sync2 u_sync_cal  (.clk(clk), .rst_n(rst_n_s), .d(cal_in),       .q(cal_s));
   sync2 u_sync_done (.clk(clk), .rst_n(rst_n_s), .d(tdc_done_raw), .q(tdc_done_s));
+  sync2 u_sync_strt (.clk(clk), .rst_n(rst_n_s), .d(start_seen),   .q(start_s));
+  sync2 u_sync_stop (.clk(clk), .rst_n(rst_n_s), .d(stop_seen),    .q(stop_s));
 
   // ring_rst_n: glitch-free (it is a flop) async reset for the ring domain.
   //             It drives a large reset tree, so it is NOT used as data in the
@@ -157,13 +187,14 @@ module tt_um_ngyufm_stopwatch (
   //             falls together with ring_rst_n) is used there instead.
   //             This keeps the long reset-tree delay out of clk-domain paths
   //             (fixes the ss/125C setup violation of the first version).
-  // mode_cal / mode_sns: latched only while ARM is high, so they are static
-  //             during a measurement.
+  // mode_cal / mode_sns / mode_tx: latched only while ARM is high, so they
+  //             are static during a measurement. CAL wins over TX.
   reg ring_rst_n;
   reg arm_d;
   reg armed_q;
   reg mode_cal;
   reg mode_sns;
+  reg mode_tx;
   always @(posedge clk or negedge rst_n_s)
     if (!rst_n_s) begin
       ring_rst_n <= 1'b0;
@@ -171,6 +202,7 @@ module tt_um_ngyufm_stopwatch (
       armed_q    <= 1'b0;
       mode_cal   <= 1'b0;
       mode_sns   <= 1'b0;
+      mode_tx    <= 1'b0;
     end else begin
       ring_rst_n <= ~arm_s;
       arm_d      <= arm_s;
@@ -178,35 +210,92 @@ module tt_um_ngyufm_stopwatch (
       if (arm_s) begin
         mode_cal <= cal_s | cal_spi;
         mode_sns <= (cal_s | cal_spi) & sns_en;
+        mode_tx  <= ~(cal_s | cal_spi) & tx_en;
       end
     end
 
   // ------------------------------------------------------------------
-  // clk domain: calibration window
-  // cal_run is high for exactly 2^N clk cycles (N = 10 + calw), then DONE
-  // follows 16 cycles later (rings stopped, ripple counters settled).
-  // Counting stops at DONE, long before bit N+1 could be reached, so bit N
-  // alone tells "window over".
+  // clk domain: one counter, two jobs (mode is static while armed)
+  //
+  // CAL mode: calibration window. cal_run is high for exactly 2^N clk cycles
+  //   (N = 10 + calw), then DONE follows 16 cycles later (rings stopped,
+  //   ripple counters settled). Counting stops at DONE, long before bit N+1
+  //   could be reached, so bit N alone tells "window over".
+  //
+  // TDC mode: coarse (Nutt-style) clk counter. Counts while the synchronised
+  //   START is seen and the synchronised STOP is not, so
+  //   coarse = interval / Tclk  (+-1, both synchronisers have the same delay).
+  //   TX mode: counts from ARM instead; the TX pulse rises on the clk edge
+  //   where the count goes 0 -> 1 and lasts 2^TX_W cycles (it ends early if
+  //   the echo arrives before that - use BLANK to prevent it), so
+  //   coarse = interval / Tclk + const.
+  //   Saturates at 2^21 (~42 ms at 50 MHz) = coarse overflow.
+  //
+  // STOP blanking: stop_open_q rises once the count reaches BLANK * unit;
+  //   until then STOP edges are ignored (only if BLANK != 0).
   // ------------------------------------------------------------------
   reg [CALC_W-1:0] cal_cnt;
   reg              cal_run;
   reg              cal_done;
+  reg              tx_q;
+  reg              stop_open_q;
   wire [10:0]      cal_hi  = cal_cnt[20:10];
   wire             cal_bit = cal_hi[calw];
+  wire             cnt_ovf = cal_cnt[CALC_W-1];
+  wire             cnt_en  = ~stop_s & ~cnt_ovf & (mode_tx | start_s);
+
+  // TX pulse: high while count < 2^TX_W
+  wire [15:0] tx_hmask;  // bit i set when i >= TX_W
+  genvar gi;
+  generate
+    for (gi = 0; gi < 16; gi = gi + 1) begin : g_txm
+      assign tx_hmask[gi] = (tx_w <= gi);
+    end
+  endgenerate
+  wire tx_on = ~|(cal_cnt[15:0] & tx_hmask) & ~|cal_cnt[CALC_W-1:16];
+
+  // Blanking compare: count (in units) >= BLANK
+  reg [7:0] cnt_unit;
+  reg       cnt_unit_hi;  // count in units >= 256
+  always @(*) begin
+    case (blank_u)
+      2'd0: begin cnt_unit = cal_cnt[7:0];   cnt_unit_hi = |cal_cnt[21:8];  end
+      2'd1: begin cnt_unit = cal_cnt[11:4];  cnt_unit_hi = |cal_cnt[21:12]; end
+      2'd2: begin cnt_unit = cal_cnt[15:8];  cnt_unit_hi = |cal_cnt[21:16]; end
+      default: begin cnt_unit = cal_cnt[19:12]; cnt_unit_hi = |cal_cnt[21:20]; end
+    endcase
+  end
+  wire blank_over = cnt_unit_hi | (cnt_unit >= r_blank);
+
   always @(posedge clk or negedge rst_n_s)
     if (!rst_n_s) begin
-      cal_cnt  <= 0;
-      cal_run  <= 1'b0;
-      cal_done <= 1'b0;
-    end else if (!armed_q || !mode_cal) begin
-      cal_cnt  <= 0;
-      cal_run  <= 1'b0;
-      cal_done <= 1'b0;
-    end else if (!cal_done) begin
-      cal_cnt  <= cal_cnt + 1'b1;
-      cal_run  <= ~cal_bit;
-      cal_done <= cal_bit & (cal_cnt[3:0] == 4'hF);
+      cal_cnt     <= 0;
+      cal_run     <= 1'b0;
+      cal_done    <= 1'b0;
+      tx_q        <= 1'b0;
+      stop_open_q <= 1'b0;
+    end else if (!armed_q) begin
+      cal_cnt     <= 0;
+      cal_run     <= 1'b0;
+      cal_done    <= 1'b0;
+      tx_q        <= 1'b0;
+      stop_open_q <= 1'b0;
+    end else if (mode_cal) begin
+      if (!cal_done) begin
+        cal_cnt  <= cal_cnt + 1'b1;
+        cal_run  <= ~cal_bit;
+        cal_done <= cal_bit & (cal_cnt[3:0] == 4'hF);
+      end
+    end else begin
+      if (cnt_en) cal_cnt <= cal_cnt + 1'b1;
+      tx_q <= mode_tx & tx_on & ~stop_s;  // an accepted echo ends the pulse early
+      if ((mode_tx | start_s) & blank_over) stop_open_q <= 1'b1;
     end
+
+  // STOP enable for the ring domain: a flop (or a static config bit), so
+  // it never glitches. A STOP edge right at the end of the blanking time may
+  // or may not be accepted.
+  wire stop_en = blank_0 | stop_open_q;
 
   // TDC done: one more flop after the synchroniser gives the ripple counters
   // >= 40 ns to settle after the rings stop.
@@ -224,14 +313,15 @@ module tt_um_ngyufm_stopwatch (
 
   // START / STOP edge capture. These flops are clocked directly by the pins
   // (no synchroniser - that would destroy the timing we want to measure).
-  reg start_seen, stop_seen;
-  always @(posedge start_in or negedge rr_n)
+  // In TX mode START comes from the TX flop instead of the pin (static mux).
+  wire start_clk = mode_tx ? tx_q : start_in;
+  always @(posedge start_clk or negedge rr_n)
     if (!rr_n) start_seen <= 1'b0;
     else start_seen <= ~mode_cal;
 
   always @(posedge stop_in or negedge rr_n)
     if (!rr_n) stop_seen <= 1'b0;
-    else stop_seen <= ~mode_cal;
+    else stop_seen <= ~mode_cal & stop_en;
 
   wire              slow_tap, fast_tap;
   wire [CNT_W-1:0]  slow_cnt, fast_cnt;
@@ -360,17 +450,33 @@ module tt_um_ngyufm_stopwatch (
   assign rb[6] = status;
   assign rb[7] = id_byte;
 
+  // Coarse counter status
+  wire [7:0] status2 = {mode_tx,     // [7] pulse/echo (TX) mode
+                        tx_q,        // [6] TX pulse active
+                        stop_en,     // [5] STOP accepted (blanking over)
+                        start_s,     // [4] START seen (synchronised)
+                        stop_s,      // [3] STOP seen (synchronised)
+                        cnt_ovf & ~mode_cal,  // [2] coarse counter overflow
+                        2'b00};
+
   // SPI register map (read)
-  //   0x00..0x02 configuration registers
-  //   0x08..0x0F the 8 result bytes (same order as SEL 0..7)
+  //   0x00..0x04 configuration registers
   //   0x07       VERSION
+  //   0x08..0x0F the 8 result bytes (same order as SEL 0..7)
+  //   0x10..0x12 coarse counter (CAL mode: window counter), 0x13 status2
   always @(*) begin
     casez (spi_addr)
       7'h00:      spi_rdata = r_cfg;
       7'h01:      spi_rdata = {r_mon[6:3], 1'b0, r_mon[2:0]};
       7'h02:      spi_rdata = {3'b000, r_sns};
+      7'h03:      spi_rdata = r_txc;
+      7'h04:      spi_rdata = r_blank;
       7'h07:      spi_rdata = VERSION;
       7'b0001???: spi_rdata = rb[spi_addr[2:0]];
+      7'h10:      spi_rdata = cal_cnt[7:0];
+      7'h11:      spi_rdata = cal_cnt[15:8];
+      7'h12:      spi_rdata = {2'b00, cal_cnt[21:16]};
+      7'h13:      spi_rdata = status2;
       default:    spi_rdata = 8'h00;
     endcase
   end
@@ -383,10 +489,14 @@ module tt_um_ngyufm_stopwatch (
     if (!rst_n_s) uo_q <= 8'h00;
     else uo_q <= rb[sel];
 
+  // TX output: tx_q is a flop, TX_POL a static config bit
+  assign tx_out  = tx_q ^ tx_pol;
+
   assign uo_out  = uo_q;
-  //               [7]   [6]      [5]       [4:1] inputs  [0]
-  assign uio_out = {1'b0, mon_out, spi_miso, 4'b0000,     done};
-  assign uio_oe  = 8'b0110_0001;  // DONE, MISO, MON are outputs
+  //               [7]     [6]      [5]       [4:1] inputs  [0]
+  assign uio_out = {tx_out, mon_out, spi_miso, 4'b0000,     done};
+  // DONE, MISO, MON are always outputs; uio[7] (TX) only when TX_EN = 1
+  assign uio_oe  = {tx_en, 7'b110_0001};
 
   // List all unused inputs to prevent warnings
   wire _unused = &{ena, uio_in[7:5], uio_in[0], 1'b0};
