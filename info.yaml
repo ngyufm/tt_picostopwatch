@@ -3,7 +3,7 @@ project:
   title:        "Picosecond Stopwatch (Vernier ring TDC)"      # Project title
   author:       "ngyufm"      # Your name
   discord:      ""      # Your discord username, for communication and automatically assigning you a Tapeout role (optional)
-  description:  "Vernier ring-oscillator time-to-digital converter: measures START->STOP intervals with ~50-450 ps resolution"      # One line description of what your project does
+  description:  "Vernier ring-oscillator time-to-digital converter: measures START->STOP intervals with ~25-550 ps resolution"      # One line description of what your project does
   language:     "Verilog" # other examples include SystemVerilog, Amaranth, VHDL, etc
   clock_hz:     50000000       # Clock frequency in Hz (or 0 if not applicable)
 
@@ -31,7 +31,7 @@ pinout:
   # Inputs
   ui[0]: "START (rising edge)"
   ui[1]: "STOP (rising edge)"
-  ui[2]: "ARM (1 = clear, 0 = armed)"
+  ui[2]: "ARM (1 = clear and hold, 1->0 = arm)"
   ui[3]: "TRIM[0]"
   ui[4]: "TRIM[1]"
   ui[5]: "SEL[0] result byte select"

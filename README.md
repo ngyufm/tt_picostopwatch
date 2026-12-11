@@ -3,7 +3,7 @@
 # Picosecond Stopwatch: a Vernier ring-oscillator TDC for Tiny Tapeout (GF180)
 
 `tt_um_ngyufm_stopwatch` measures the time between a rising edge on START and a rising edge on STOP with
-~50–450 ps resolution (selectable with the TRIM pins). The design uses two gated ring oscillators built from
+~25–550 ps resolution (selectable with the TRIM pins and, over SPI, the fast-ring trim). The design uses two gated ring oscillators built from
 hand-instantiated GF180 standard cells, a phase detector, ripple lap counters and an on-chip calibration mode.
 Add-ons, all off after reset: SPI configuration registers, a bank of four sensor ring oscillators for on-die
 temperature/supply estimation, a ring-monitor output, a Nutt-style coarse clk counter, and a pulse/echo mode
@@ -19,7 +19,7 @@ temperature/supply estimation, a ring-monitor output, a Nutt-style coarse clk co
 |------|------|
 | `src/project.v` | Top level: pins, CDC, calibration window, phase detector, readout |
 | `src/tdc_ring.v` | The TDC ring oscillators: explicit GF180 cells (intentional combinational loops) |
-| `src/sns_ring.v` | Sensor ring oscillators (inv / nor4 / dlyd / mux2) |
+| `src/sns_ring.v` | Sensor ring oscillators (inv / nor4 / xor2 / mux2) |
 | `src/spi_slave.v` | SPI mode-0 slave, oversampled by clk |
 | `src/ripple_counter.v`, `src/sync2.v` | Ripple counter, 2-flop synchroniser |
 | `src/config.json` | LibreLane config; `RSZ_DONT_TOUCH_RX = "ringosc"` protects the rings |
