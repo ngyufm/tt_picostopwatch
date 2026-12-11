@@ -251,6 +251,8 @@ parasitics, the clock domain frozen in the armed state:
 - Minimum pulse width at the pins: about 1.2 ns on START and 0.7 ns on STOP; shorter pulses are ignored, longer
   ones give exactly the same result as a held level. The design expects START/STOP to stay high until DONE
   (only the rising edge matters), so keep pulses comfortably long, e.g. from an echo comparator.
+- INV mode with the fast ring 272 ps slower (TRIM 0 + TRIMF 2): counts step once per |LSB|, monotonic, every
+  result within one |LSB|, no whole-period jumps.
 - No glitches on the ring enables or counter clocks.
 
 ### Timing sign-off notes
