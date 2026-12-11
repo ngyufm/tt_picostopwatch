@@ -189,9 +189,9 @@ intervals, wait for STATUS2 bit 3 (STOP seen) instead of DONE. Read it over SPI 
 
 | Quantity | Value |
 |----------|-------|
-| Vernier, positive intervals | up to 2^23 slow laps: ~31–37 ms (tt), ~44–53 ms (ss), ~23–28 ms (ff) |
-| Vernier, negative (STOP before START) | down to ~−14.6 µs (tt), 4096 fast laps in total |
-| Vernier LSB | see the ring table below (pin trims 60–805 ps at tt; finer combinations with TRIMF/INV) |
+| Vernier, positive intervals | up to 2^23 slow laps: ~32–35 ms (tt), ~45–50 ms (ss), ~24–27 ms (ff) |
+| Vernier, negative (STOP before START) | down to ~−15 µs (tt), ~−21 µs (ss), ~−11 µs (ff): 4096 fast laps in total |
+| Vernier LSB | see the ring table below (pin trims 124–536 ps at tt; ~23 ps and others with TRIMF/INV) |
 | Coarse counter | 0 … 2^31 clk ≈ 43 s, ±1 clk (20 ns), scale = your clk |
 | Min. pulse width at the pins | ~1.2 ns START, ~0.7 ns STOP |
 | Dead time | catch-up ≤ Ts/LSB laps after STOP (~0.2 µs at TRIM 0) + a few clk for DONE + readout/ARM |
