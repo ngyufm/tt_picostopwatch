@@ -35,6 +35,15 @@
   "//": "resizing/removing ring cells, which would change (or break) the ring periods.",
   "RSZ_DONT_TOUCH_RX": "ringosc",
 
+  "//": "MANUAL_GLOBAL_PLACEMENTS - stopwatch: the placer pulled each ring's output-tap inverter",
+  "//": "~110 um towards the counters, putting a long wire INSIDE the ring loop (on node n0).",
+  "//": "Pin the taps next to their rings' enable NAND, so the long wire is on the tap output.",
+  "//": "Coordinates match where global placement puts the rings (it is deterministic).",
+  "MANUAL_GLOBAL_PLACEMENTS": {
+    "u_ring_fast.ringosc_tap": {"location": [244.0, 94.1], "orientation": "N"},
+    "u_ring_slow.ringosc_tap": {"location": [254.0, 86.2], "orientation": "N"}
+  },
+
   "//": "EXTRA_EXCLUDED_CELLS - stopwatch: without this the resizer picked dlyb_1 delay cells",
   "//": "(~4.6 ns at ss/125C) as input and fanout buffers, causing setup/recovery violations.",
   "EXTRA_EXCLUDED_CELLS": [
