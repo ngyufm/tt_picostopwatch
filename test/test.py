@@ -989,3 +989,184 @@ async def test_fast_ring_trim(dut):
     pins.arm = 1
     pins.apply()
     await spi_write(dut, pins, R_TRIMF, [0])
+
+
+# ----------------------------------------------------------------------------
+# Garbage in: inputs that arrive at the wrong time or in the wrong order
+# ----------------------------------------------------------------------------
+
+
+async def pulse_pin(pins, name, width_ps, gap_ps=0):
+    setattr(pins, name, 1)
+    pins.apply()
+    await Timer(width_ps, unit="ps")
+    setattr(pins, name, 0)
+    pins.apply()
+    if gap_ps:
+        await Timer(gap_ps, unit="ps")
+
+
+@cocotb.test(skip=GL)
+async def test_garbage_inputs(dut):
+    """Edges before ARM, inputs already high at ARM, bouncing / repeated
+    edges, edges during CAL, STOP long before START, TRIM changed mid-run,
+    runt ARM pulses: nothing hangs, nothing is captured that shouldn't be,
+    and a normal measurement afterwards is still correct."""
+    pins = await reset(dut, trim=1)
+    _, cal = await calibrate(dut, pins, 1)
+    pins.trim = 1
+    off = await tdc_offset(dut, pins, cal)
+
+    async def check_normal(tag):
+        r = await measure(dut, pins, 2345)
+        est = tc.interval_ps(r.slow, r.fast, cal) - off
+        assert r.flag("hit") and abs(est - 2345) <= tdc_tol_ps(cal, 2345), f"after {tag}: {est:.1f} ps {r.flags()}"
+
+    # 1. START/STOP edges while ARM is still high: held in reset, ignored
+    pins.start = pins.stop = 0
+    pins.arm = 1
+    pins.apply()
+    for _ in range(3):
+        await pulse_pin(pins, "stop", 3000, 1000)
+        await pulse_pin(pins, "start", 3000, 1000)
+    pins.arm = 0
+    pins.apply()
+    await ClockCycles(dut.clk, 200)
+    b = await read_all(dut, pins)
+    assert b[0:6] == [0] * 6 and not b[6] & ((1 << ST_START) | (1 << ST_STOP) | (1 << ST_DONE)), \
+        "edges before arming must not be captured"
+    await check_normal("edges before ARM")
+
+    # 2. START and STOP already high when ARM is released: no rising edge, no run
+    pins.arm = 1
+    pins.start = pins.stop = 1
+    pins.apply()
+    await ClockCycles(dut.clk, 5)
+    pins.arm = 0
+    pins.apply()
+    await ClockCycles(dut.clk, 200)
+    b = await read_all(dut, pins)
+    assert b[0:6] == [0] * 6 and not b[6] & ((1 << ST_START) | (1 << ST_STOP) | (1 << ST_DONE))
+    #    ... then low and high again: that IS a measurement (fresh edges while armed)
+    pins.start = pins.stop = 0
+    pins.apply()
+    await Timer(5000, unit="ps")
+    pins.start = 1
+    pins.apply()
+    await Timer(2345, unit="ps")
+    pins.stop = 1
+    pins.apply()
+    assert await wait_done(dut, 2000)
+    r = tc.Readout.from_bytes(await read_all(dut, pins))
+    est = tc.interval_ps(r.slow, r.fast, cal) - off
+    assert r.flag("hit") and abs(est - 2345) <= tdc_tol_ps(cal, 2345)
+
+    # 3. bouncing first edges and extra pulses afterwards: only the FIRST rising
+    #    edge of each input counts
+    await arm(dut, pins)
+    await Timer(3217, unit="ps")
+    await pulse_pin(pins, "start", 300, 200)  # first START edge = t0
+    await pulse_pin(pins, "start", 300, 200)
+    pins.start = 1
+    pins.apply()
+    await Timer(2345 - 1000, unit="ps")
+    await pulse_pin(pins, "stop", 300, 200)  # first STOP edge = t0 + 2345 ps
+    pins.stop = 1
+    pins.apply()
+    for _ in range(5):  # garbage after both edges
+        await Timer(700, unit="ps")
+        pins.start ^= 1
+        pins.stop ^= 1
+        pins.apply()
+    assert await wait_done(dut, 2000)
+    r = tc.Readout.from_bytes(await read_all(dut, pins))
+    est = tc.interval_ps(r.slow, r.fast, cal) - off
+    dut._log.info(f"bouncing edges: {est:.1f} ps (true 2345)")
+    assert r.flag("hit") and abs(est - 2345) <= tdc_tol_ps(cal, 2345)
+
+    # 4. START/STOP edges during CAL: ignored, CAL counts unaffected
+    pins.trim, pins.cal = 1, 1
+    await arm(dut, pins)
+    for _ in range(20):
+        await pulse_pin(pins, "start", 1500, 800)
+        await pulse_pin(pins, "stop", 1500, 800)
+    assert await wait_done(dut, (1 << 16) + 200)
+    r = tc.Readout.from_bytes(await read_all(dut, pins))
+    window_ns = (1 << 16) * CLK_PERIOD_NS
+    assert not (r.flag("start_seen") or r.flag("stop_seen") or r.flag("hit"))
+    assert abs(r.fast - window_ns / T_FAST_NS) <= 3 and abs(r.slow - window_ns / (T_FAST_NS + T_SLOW_EXTRA_NS[1])) <= 3
+    pins.cal = 0
+    pins.arm = 1
+    pins.apply()
+    await ClockCycles(dut.clk, 5)
+
+    # 5. STOP long BEFORE START: the formula still holds (negative interval)
+    #    while the fast ring needs < 4096 laps in total; beyond that OVF_FAST
+    for d in [-5_000, -50_000, -1_000_000]:
+        r = await measure(dut, pins, d, max_cycles=3000)
+        est = tc.interval_ps(r.slow, r.fast, cal) - off
+        dut._log.info(f"STOP {-d} ps before START: {est:.1f} ps, Nf={r.fast} {r.flags()}")
+        assert r.flag("hit") and abs(est - d) <= tdc_tol_ps(cal, d)
+    r = await measure(dut, pins, -30_000_000, max_cycles=3000)  # 30 us: > 4096 fast laps
+    dut._log.info(f"STOP 30 us before START: Nf={r.fast} {r.flags()}")
+    assert r.flag("ovf_fast") and r.flag("done") and not r.flag("hit")
+
+    # 6. TRIM pins changed in the middle of a run (misuse: the trim mux is live).
+    #    The result may be wrong, but the chip must finish or be clearable by ARM.
+    await arm(dut, pins)
+    pins.start = 1
+    pins.apply()
+    for t in (3, 0, 2, 1):
+        await Timer(1700, unit="ps")
+        pins.trim = t
+        pins.apply()
+    pins.stop = 1
+    pins.apply()
+    await wait_done(dut, 5000)
+    dut._log.info(f"TRIM changed mid-run: status {tc.Readout.from_bytes(await read_all(dut, pins)).flags()}")
+    pins.trim = 1
+    await check_normal("TRIM change mid-run")
+
+    # 7. ARM runt pulses (shorter than the 2-flop synchroniser can see) and an
+    #    ARM bounce: either ignored or a clean re-arm, never a stuck state
+    await arm(dut, pins)
+    pins.start = 1
+    pins.apply()
+    await Timer(5000, unit="ps")
+    for w in (3_000, 7_000, 15_000, 25_000):  # < 1 clk .. > 1 clk
+        await pulse_pin(pins, "arm", w, 50_000)
+    await ClockCycles(dut.clk, 20)
+    st = await read_byte(dut, pins, 6)
+    dut._log.info(f"after ARM runts: status {st:02x}")
+    await check_normal("ARM runt pulses")
+
+    # 8. Random SPI garbage to unused addresses, broken frames, random lengths:
+    #    the configuration registers must not change
+    import random
+    rnd = random.Random(1234)
+    before = await spi_read(dut, pins, R_CFG, 6)
+    for _ in range(25):
+        addr = rnd.choice([0x06] + list(range(0x14, 0x80)))
+        data = [rnd.randrange(256) for _ in range(rnd.randrange(0, 4))]
+        if rnd.random() < 0.5:
+            await spi_xfer(dut, pins, [addr] + data)  # write to an unused address
+        else:
+            await spi_xfer(dut, pins, [0x80 | rnd.randrange(128)] + data)  # random read
+        if rnd.random() < 0.3:  # a frame cut off after a few bits
+            pins.cs_n = 0
+            pins.apply()
+            await Timer(400, unit="ns")
+            for _ in range(rnd.randrange(1, 8)):
+                pins.mosi = rnd.randrange(2)
+                pins.sck = 1
+                pins.apply()
+                await Timer(SPI_HALF_NS, unit="ns")
+                pins.sck = 0
+                pins.apply()
+                await Timer(SPI_HALF_NS, unit="ns")
+            pins.cs_n = 1
+            pins.apply()
+            await Timer(400, unit="ns")
+    after = await spi_read(dut, pins, R_CFG, 6)
+    assert before == after, f"SPI garbage changed registers: {before} -> {after}"
+    await check_normal("SPI garbage")

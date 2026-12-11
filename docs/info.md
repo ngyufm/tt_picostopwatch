@@ -255,6 +255,17 @@ parasitics, the clock domain frozen in the armed state:
   result within one |LSB|, no whole-period jumps.
 - No glitches on the ring enables or counter clocks.
 
+### Inputs at the wrong time (tested)
+
+- START/STOP edges while ARM=1 are ignored (the edge flops are held in reset). Inputs that are already high when
+  ARM is released do nothing until they go low and high again.
+- Only the first rising edge of START and of STOP counts; bounces and later pulses are ignored.
+- START/STOP during CAL are ignored.
+- STOP *before* START is measured as a negative interval (same formula), as long as the fast ring needs fewer
+  than 4096 laps in total (down to about −14 µs); beyond that the run ends with OVF_FAST and DONE.
+- Changing TRIM during a run gives a wrong result but never hangs; ARM always recovers. Runt ARM pulses are
+  either ignored or re-arm cleanly. SPI garbage (unused addresses, cut-off frames) changes nothing.
+
 ### Timing sign-off notes
 
 The Tiny Tapeout GF180 flow signs off at the typical corner (tt, 25 °C, 3.3 V: +7.9 ns setup slack at 50 MHz).
