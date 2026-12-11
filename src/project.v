@@ -201,11 +201,15 @@ module tt_um_ngyufm_stopwatch (
   reg mode_cal;
   reg mode_sns;
   reg mode_tx;
+  reg cnt_clr_q;  // = ~armed_q, a separate flop just for the window/coarse
+                  // counter block (keeps its 30-flop fanout off armed_q;
+                  // written as an OR so synthesis cannot merge the two)
   always @(posedge clk or negedge rst_n_s)
     if (!rst_n_s) begin
       ring_rst_n <= 1'b0;
       arm_d      <= 1'b1;
       armed_q    <= 1'b0;
+      cnt_clr_q  <= 1'b1;
       mode_cal   <= 1'b0;
       mode_sns   <= 1'b0;
       mode_tx    <= 1'b0;
@@ -213,6 +217,7 @@ module tt_um_ngyufm_stopwatch (
       ring_rst_n <= ~arm_s;
       arm_d      <= arm_s;
       armed_q    <= ~arm_s & ~arm_d;
+      cnt_clr_q  <= arm_s | arm_d;
       if (arm_s) begin
         mode_cal <= cal_s | cal_spi;
         mode_sns <= (cal_s | cal_spi) & sns_en;
@@ -290,7 +295,7 @@ module tt_um_ngyufm_stopwatch (
       tx_q        <= 1'b0;
       stop_open_q <= 1'b0;
       cnt_inc_q   <= 1'b0;
-    end else if (!armed_q) begin
+    end else if (cnt_clr_q) begin
       cal_cnt     <= 0;
       cal_run     <= 1'b0;
       cal_done    <= 1'b0;
