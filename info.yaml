@@ -20,6 +20,8 @@ project:
   source_files:
     - "project.v"
     - "tdc_ring.v"
+    - "sns_ring.v"
+    - "spi_slave.v"
     - "ripple_counter.v"
     - "sync2.v"
 
@@ -49,11 +51,11 @@ pinout:
   # Bidirectional pins
   uio[0]: "DONE (output)"
   uio[1]: "CAL mode (input)"
-  uio[2]: ""
-  uio[3]: ""
-  uio[4]: ""
-  uio[5]: ""
-  uio[6]: ""
+  uio[2]: "SPI CS_n (input, tie high if SPI unused)"
+  uio[3]: "SPI SCK (input, mode 0, <= 4 MHz)"
+  uio[4]: "SPI MOSI (input)"
+  uio[5]: "SPI MISO (output)"
+  uio[6]: "MON ring monitor (output)"
   uio[7]: ""
 
 # Do not change!

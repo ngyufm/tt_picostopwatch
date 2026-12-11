@@ -69,7 +69,7 @@ module fpga_top (
   tt_um_ngyufm_stopwatch dut (
       .ui_in  ({sel, trim, arm, stop, start}),
       .uo_out (uo_out),
-      .uio_in ({6'b0, cal, 1'b0}),
+      .uio_in ({5'b0, 1'b1, cal, 1'b0}),  // CS_n (uio[2]) held high: SPI idle
       .uio_out(uio_out),
       .uio_oe (uio_oe),
       .ena    (1'b1),

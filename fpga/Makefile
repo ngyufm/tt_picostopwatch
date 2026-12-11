@@ -10,7 +10,8 @@ FAMILY  = GW2A-18C
 BOARD   = tangprimer20k
 TOP     = fpga_top
 
-SRC     = ../src/project.v ../src/tdc_ring.v ../src/ripple_counter.v ../src/sync2.v \
+SRC     = ../src/project.v ../src/tdc_ring.v ../src/sns_ring.v ../src/spi_slave.v \
+          ../src/ripple_counter.v ../src/sync2.v \
           gf180_cells_fpga.v fpga_top.v
 
 all: build/stopwatch.fs

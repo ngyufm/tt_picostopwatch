@@ -103,6 +103,11 @@ as the measurement.
 | uo[7:0]   | Selected result byte |
 | uio[0]    | DONE (output): measurement or calibration finished |
 | uio[1]    | CAL (input): 1 = calibration mode (change only while ARM=1) |
+| uio[2]    | SPI CS_n (input). **Tie high if SPI is not used** |
+| uio[3]    | SPI SCK (input), mode 0, at most clk/12 (~4 MHz) |
+| uio[4]    | SPI MOSI (input) |
+| uio[5]    | SPI MISO (output) |
+| uio[6]    | MON (output): ring monitor, selected ring / 2^(MON_DIV+1); 0 when off |
 
 | SEL | TDC mode                 | CAL mode            |
 |-----|--------------------------|---------------------|
@@ -113,13 +118,56 @@ as the measurement.
 | 4   | slow laps [15:8]         | slow cycles [15:8]  |
 | 5   | slow laps [23:16]        | slow cycles [23:16] |
 | 6   | status                   | status              |
-| 7   | id = `0xA0 \| cal_running<<2 \| TRIM` | same |
+| 7   | id = `0xA0 \| sensor_mode<<3 \| cal_running<<2 \| TRIM` | same |
 
 Status byte: bit0 DONE, bit1 HIT (valid catch-up), bit2 OVF_FAST (no catch-up within 4096 laps: the rings may be
 swapped by mismatch, so try a larger TRIM), bit3 OVF_SLOW (interval > 2^23 slow laps), bit4 START seen,
 bit5 STOP seen, bit6 CAL mode, bit7 armed.
 
 The two counters are shared between the modes, so the laps and the calibration counts come from separate runs.
+
+## Add-ons (SPI, sensor rings, ring monitor)
+
+Everything below is **off after reset**: with CS_n held high the chip behaves exactly like the pin-only design.
+
+### SPI registers
+
+Mode 0 (SCK idles low, data sampled on the rising edge, MSB first), SCK ≤ clk/12. One frame = CS_n low,
+a command byte `{R/W#, addr[6:0]}` (1 = read), then data bytes; the address auto-increments.
+CS_n, SCK and MOSI are oversampled by `clk`, so `clk` must be running.
+
+| Addr      | Name     | Bits |
+|-----------|----------|------|
+| 0x00      | CFG      | [1:0] TRIM_SPI, [2] TRIM_SRC (1 = use TRIM_SPI instead of the pins), [3] CAL_SPI (OR'd with the CAL pin), [7:4] CALW: CAL window = 2^(10+min(CALW,10)) clk cycles. Reset 0x60 (2^16) |
+| 0x01      | MON      | [2:0] MON_SRC: 0 off, 1 TDC fast ring, 2 TDC slow ring, 4–7 sensor ring 0–3; [7:4] MON_DIV (max 9). Reset 0x00 |
+| 0x02      | SNS      | [1:0] SNS_A, [3:2] SNS_B, [4] SNS_EN. Reset 0x04 (A = inv, B = nor4, off) |
+| 0x07      | VERSION  | 0x02 (read only) |
+| 0x08–0x0F | RESULT   | the 8 result bytes, same order as SEL 0–7 (read only) |
+
+Like TRIM and CAL, change CFG/SNS only while ARM=1. CAL_SPI and SNS_EN are latched while ARM is high.
+
+### Sensor rings (on-die temperature and supply)
+
+Four extra ring oscillators built from different cells: 0 = inverters, 1 = NOR4, 2 = delay cells (dlyd) +
+inverters, 3 = mux2 + inverters. All of them slow down by ~0.24 %/°C, and they speed up by ~0.03 %/mV at
+3.3 V, but the ratio between the two effects differs slightly between cell types. Counting two different
+rings over the same window gives two equations in (ΔT, ΔV).
+
+**Sensor-CAL:** set SNS_EN=1 and choose SNS_A / SNS_B, then run a normal calibration (CAL pin or CAL_SPI,
+ARM 1→0, wait for DONE). The "fast" counter (bytes 0–2) then holds ring A's cycle count and the "slow" counter
+(bytes 3–5) ring B's; the TDC rings stay off. id bit 3 shows sensor mode.
+
+ngspice sweeps (GF180 models, typical/ss/ff corners, −20…85 °C) give roughly 5–9 m°C of temperature error per
+1 ppm of count noise for the best pairs. The best partner for the inverter ring depends on the process corner
+(NOR4 at tt/ff, delay cell at ss), which is why there are several. Calibrate the coefficients on your own chip
+(vary temperature at a fixed supply, then the supply at a fixed temperature). The supply must be very stable:
+at 3.3 V, 1 mV looks like ~0.14 °C.
+
+### Ring monitor
+
+MON_SRC selects a ring, and uio[6] outputs that ring divided by 2^(MON_DIV+1), so the ring frequency can be
+measured directly with a frequency counter or scope. Selecting a sensor ring as the source also starts it. A TDC
+ring only runs during a measurement or CAL. Don't monitor a sensor ring while you sensor-CAL with it.
 
 ## How to test
 
@@ -129,7 +177,8 @@ The two counters are shared between the modes, so the laps and the calibration c
 3. **Zero offset:** ARM=0, then drive START and STOP from the *same* edge. Wait for DONE and read bytes 0–5. This
    gives the fixed path difference between the two inputs.
 4. **Measure:** ARM=1→0, apply START then STOP, wait for DONE, check status bit1 (HIT) = 1, read bytes 0–5.
-5. Convert:
+5. Optional SPI check: read address 0x07, which should return 0x02.
+6. Convert:
 
 ```
 python sw/tdc_convert.py --cal "<8 CAL bytes>" --tdc "<8 TDC bytes>" --offset-ps <zero-run result>

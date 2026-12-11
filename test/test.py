@@ -18,7 +18,8 @@ import sys
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles, Timer
+from cocotb.triggers import ClockCycles, Edge, First, Timer
+from cocotb.utils import get_sim_time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sw"))
 import tdc_convert as tc  # noqa: E402
@@ -47,6 +48,9 @@ class Pins:
         self.trim = 0
         self.sel = 0
         self.cal = 0
+        self.cs_n = 1
+        self.sck = 0
+        self.mosi = 0
 
     def apply(self):
         self.dut.ui_in.value = (
@@ -56,7 +60,12 @@ class Pins:
             | (self.trim & 3) << 3
             | (self.sel & 7) << 5
         )
-        self.dut.uio_in.value = (self.cal & 1) << 1
+        self.dut.uio_in.value = (
+            (self.cal & 1) << 1
+            | (self.cs_n & 1) << 2
+            | (self.sck & 1) << 3
+            | (self.mosi & 1) << 4
+        )
 
 
 async def reset(dut, trim=0, cal=0):
@@ -97,6 +106,52 @@ async def arm(dut, pins):
     pins.arm = 0
     pins.apply()
     await ClockCycles(dut.clk, 5)  # 2 sync flops + 1 register, plus margin
+
+
+SPI_HALF_NS = 120  # SCK half period: 4.17 MHz = clk/12, the documented maximum
+
+# SPI register addresses
+R_CFG, R_MON, R_SNS = 0x00, 0x01, 0x02
+R_VERSION, R_READOUT = 0x07, 0x08
+
+
+async def spi_xfer(dut, pins, out_bytes):
+    """One CS_n-framed SPI mode-0 transfer; returns the bytes seen on MISO."""
+    pins.sck = 0
+    pins.cs_n = 0
+    pins.apply()
+    await Timer(SPI_HALF_NS + 7, unit="ns")  # deliberately not clk-aligned
+    got = []
+    for b in out_bytes:
+        v = 0
+        for i in range(7, -1, -1):
+            pins.mosi = (b >> i) & 1
+            pins.apply()
+            await Timer(SPI_HALF_NS, unit="ns")
+            v = (v << 1) | ((int(dut.uio_out.value) >> 5) & 1)  # sample MISO at rising edge
+            pins.sck = 1
+            pins.apply()
+            await Timer(SPI_HALF_NS, unit="ns")
+            pins.sck = 0
+            pins.apply()
+        got.append(v)
+    await Timer(SPI_HALF_NS, unit="ns")
+    pins.cs_n = 1
+    pins.apply()
+    await Timer(SPI_HALF_NS, unit="ns")
+    return got
+
+
+async def spi_write(dut, pins, addr, data):
+    await spi_xfer(dut, pins, [addr & 0x7F] + list(data))
+
+
+async def spi_read(dut, pins, addr, n):
+    return (await spi_xfer(dut, pins, [0x80 | addr] + [0] * n))[1:]
+
+
+def le(bs):
+    return sum(b << (8 * i) for i, b in enumerate(bs))
 
 
 async def wait_done(dut, max_cycles):
@@ -146,7 +201,7 @@ async def test_reset_pins_and_idle_readout(dut):
     """After reset: correct uio_oe, DONE low, counters zero, id byte, ARM handshake."""
     pins = await reset(dut, trim=2)
 
-    assert int(dut.uio_oe.value) == 0b0000_0001, "only uio[0] (DONE) may be an output"
+    assert int(dut.uio_oe.value) == 0b0110_0001, "outputs: uio[0] DONE, uio[5] MISO, uio[6] MON"
     assert done(dut) == 0
 
     b = await read_all(dut, pins)
@@ -285,3 +340,131 @@ async def test_start_only_keeps_running_until_arm(dut):
     await arm(dut, pins)
     b = await read_all(dut, pins)
     assert b[0:6] == [0] * 6 and not b[6] & (1 << ST_START)
+
+
+# ----------------------------------------------------------------------------
+# Add-ons: SPI registers, CAL window length, sensor rings, ring monitor
+# ----------------------------------------------------------------------------
+
+T_SNS_NS = [3.562, 7.138, 17.482, 5.682]  # sensor ring periods in gf180_cells_sim.v
+
+
+@cocotb.test()
+async def test_spi_registers(dut):
+    """Reset values, write/readback, auto-increment, trim override, version."""
+    pins = await reset(dut, trim=1)
+    assert await spi_read(dut, pins, R_CFG, 3) == [0x60, 0x00, 0x04], "reset values"
+    assert await spi_read(dut, pins, R_VERSION, 1) == [0x02]
+    assert (int(dut.uio_out.value) >> 6) & 1 == 0, "monitor off after reset"
+
+    # parallel readout mirror: id byte follows the trim pins while TRIM_SRC = 0
+    assert await spi_read(dut, pins, R_READOUT + 7, 1) == [0xA0 | 1]
+
+    # multi-byte write with auto-increment, then read back
+    await spi_write(dut, pins, R_CFG, [0x56, 0x00, 0x0B])  # TRIM_SPI=2, TRIM_SRC=1, CALW=5
+    assert await spi_read(dut, pins, R_CFG, 3) == [0x56, 0x00, 0x0B]
+
+    # TRIM_SRC=1, TRIM_SPI=2 overrides the pins (pins still say 1)
+    assert await read_byte(dut, pins, 7) == 0xA0 | 2
+    assert await spi_read(dut, pins, R_READOUT + 7, 1) == [0xA0 | 2]
+
+    # back to pin trim
+    await spi_write(dut, pins, R_CFG, [0x60])
+    assert await read_byte(dut, pins, 7) == 0xA0 | 1
+
+    # a frame aborted half-way through a byte must not write anything
+    pins.cs_n = 0
+    pins.apply()
+    await Timer(300, unit="ns")
+    for bit in (0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1):  # cmd "write 0x00" + 3 data bits
+        pins.mosi = bit
+        pins.apply()
+        await Timer(SPI_HALF_NS, unit="ns")
+        pins.sck = 1
+        pins.apply()
+        await Timer(SPI_HALF_NS, unit="ns")
+        pins.sck = 0
+        pins.apply()
+    pins.cs_n = 1
+    pins.apply()
+    await Timer(300, unit="ns")
+    assert await spi_read(dut, pins, R_CFG, 1) == [0x60]
+
+
+@cocotb.test(skip=GL)
+async def test_spi_cal_window_and_sensor_rings(dut):
+    """CAL started from SPI with a 2^10 window. Normal CAL counts the TDC
+    rings; sensor-CAL (SNS_EN) counts sensor rings A and B instead."""
+    pins = await reset(dut, trim=0)
+    window_ns = (1 << 10) * CLK_PERIOD_NS
+
+    async def run_cal():
+        await arm(dut, pins)  # CAL pin stays 0: CAL comes from SPI
+        assert await wait_done(dut, (1 << 10) + 100), "no DONE in SPI-started CAL"
+        par = tc.Readout.from_bytes(await read_all(dut, pins))
+        ser = tc.Readout.from_bytes(await spi_read(dut, pins, R_READOUT, 8))
+        assert par == ser, "SPI readout must match the parallel readout"
+        return par
+
+    await spi_write(dut, pins, R_CFG, [0x08])  # CALW=0 -> 2^10, CAL_SPI=1, pin trim
+    r = await run_cal()
+    dut._log.info(f"TDC CAL 2^10: fast={r.fast} slow={r.slow} id={r.id:02x}")
+    assert r.flag("cal_mode") and r.flag("done") and not r.id & 0x08
+    assert abs(r.fast - window_ns / T_FAST_NS) <= 3
+    assert abs(r.slow - window_ns / (T_FAST_NS + T_SLOW_EXTRA_NS[0])) <= 3
+
+    for a, b in [(0, 1), (2, 3), (1, 1)]:
+        await spi_write(dut, pins, R_SNS, [0x10 | b << 2 | a])
+        r = await run_cal()
+        exp_a, exp_b = window_ns / T_SNS_NS[a], window_ns / T_SNS_NS[b]
+        dut._log.info(f"sensor CAL A={a} B={b}: A={r.fast} (~{exp_a:.0f}) B={r.slow} (~{exp_b:.0f}) id={r.id:02x}")
+        assert r.flag("cal_mode") and r.flag("done") and r.id & 0x08, "id bit 3 = sensor mode"
+        assert abs(r.fast - exp_a) <= 3 and abs(r.slow - exp_b) <= 3
+
+    # back to defaults: plain CAL from the pin again counts the TDC rings with 2^16
+    pins.arm = 1
+    pins.apply()
+    await spi_write(dut, pins, R_CFG, [0x60, 0x00, 0x04])
+    assert await spi_read(dut, pins, R_CFG, 3) == [0x60, 0x00, 0x04]
+
+
+@cocotb.test(skip=GL)
+async def test_ring_monitor(dut):
+    """MON output = selected ring / 2^(MON_DIV+1)."""
+    pins = await reset(dut)
+
+    async def mon_period_ns(n_edges=6):
+        t_edges = []
+        last = (int(dut.uio_out.value) >> 6) & 1
+        t0 = get_sim_time("ns")
+        while len(t_edges) < n_edges and get_sim_time("ns") - t0 < 20000:
+            await First(Edge(dut.uio_out), Timer(1000, unit="ns"))
+            v = (int(dut.uio_out.value) >> 6) & 1
+            if v and not last:
+                t_edges.append(get_sim_time("ps") / 1000)
+            last = v
+        assert len(t_edges) == n_edges, "monitor output not toggling"
+        return (t_edges[-1] - t_edges[0]) / (n_edges - 1)
+
+    for ring, div in [(0, 3), (1, 2), (3, 0)]:
+        await spi_write(dut, pins, R_MON, [div << 4 | (4 + ring)])
+        p = await mon_period_ns()
+        exp = T_SNS_NS[ring] * (1 << (div + 1))
+        dut._log.info(f"monitor sensor ring {ring} /2^{div + 1}: {p:.3f} ns (expected {exp:.3f})")
+        assert abs(p - exp) < 0.05 * exp
+
+    # TDC fast ring, seen while a CAL window runs
+    await spi_write(dut, pins, R_MON, [1 << 4 | 1])
+    pins.cal = 1
+    await arm(dut, pins)
+    p = await mon_period_ns()
+    exp = T_FAST_NS * 4
+    dut._log.info(f"monitor TDC fast ring /4: {p:.3f} ns (expected {exp:.3f})")
+    assert abs(p - exp) < 0.05 * exp
+    pins.arm = 1
+    pins.cal = 0
+    pins.apply()
+
+    await spi_write(dut, pins, R_MON, [0x00])
+    await ClockCycles(dut.clk, 5)
+    assert (int(dut.uio_out.value) >> 6) & 1 == 0

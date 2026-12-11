@@ -5,6 +5,8 @@
 `tt_um_ngyufm_stopwatch` measures the time between a rising edge on START and a rising edge on STOP with
 ~50–450 ps resolution (selectable with the TRIM pins). The design uses two gated ring oscillators built from
 hand-instantiated GF180 standard cells, a phase detector, ripple lap counters and an on-chip calibration mode.
+Add-ons, all off after reset: SPI configuration registers, a bank of four sensor ring oscillators for on-die
+temperature/supply estimation, and a ring-monitor output.
 
 - **Datasheet / theory of operation:** [docs/info.md](docs/info.md)
 - **Converting readings to picoseconds:** [sw/tdc_convert.py](sw/tdc_convert.py)
@@ -15,7 +17,9 @@ hand-instantiated GF180 standard cells, a phase detector, ripple lap counters an
 | Path | What |
 |------|------|
 | `src/project.v` | Top level: pins, CDC, calibration window, phase detector, readout |
-| `src/tdc_ring.v` | The ring oscillators: explicit GF180 cells (intentional combinational loops) |
+| `src/tdc_ring.v` | The TDC ring oscillators: explicit GF180 cells (intentional combinational loops) |
+| `src/sns_ring.v` | Sensor ring oscillators (inv / nor4 / dlyd / mux2) |
+| `src/spi_slave.v` | SPI mode-0 slave, oversampled by clk |
 | `src/ripple_counter.v`, `src/sync2.v` | Ripple counter, 2-flop synchroniser |
 | `src/config.json` | LibreLane config; `RSZ_DONT_TOUCH_RX = "ringosc"` protects the rings |
 | `test/` | cocotb tests; `gf180_cells_sim.v` gives the cells realistic delays for RTL sim |
