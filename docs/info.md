@@ -210,20 +210,20 @@ the fast ring got its own trim (TRIMF): slow-trim × fast-trim gives 16 combinat
 −130 to +240 ps before mismatch, so leftover mismatch in either direction can be trimmed out on the real chip.
 
 Post-layout result for the submitted layout (ngspice, GF180 transistor models + the routed RC parasitics of
-both rings, 3.3 V, 25 °C; ring wiring 21.5 fF fast vs 24.3 fF slow), LSB = Ts − Tf in ps with the default
+both rings, 3.3 V, 25 °C; ring wiring 19.2 fF fast vs 25.2 fF slow), LSB = Ts − Tf in ps with the default
 TRIMF = 0:
 
-| TRIM (slow branch) | tt    | ss    | ff    |
-|--------------------|-------|-------|-------|
-| 0 (nand2)          | 68.4  | 96.1  | 50.8  |
-| 1 (nor2)           | 117.4 | 169.0 | 84.9  |
-| 2 (nor3)           | 248.3 | 354.8 | 182.9 |
-| 3 (nor4)           | 318.2 | 454.8 | 235.0 |
+| TRIM (slow branch) | tt    | ss     | ff    |
+|--------------------|-------|--------|-------|
+| 0 (nand2)          | 60.5  | 81.1   | 48.1  |
+| 1 (nor2)           | 108.6 | 153.2  | 81.0  |
+| 2 (nor3)           | 501.0 | 718.1  | 367.8 |
+| 3 (nor4)           | 805.2 | 1157.5 | 590.3 |
 
-Other positive combinations at tt: TRIM 2 + TRIMF 1 ≈ 111 ps, TRIM 3 + TRIMF 1 ≈ 181 ps, and TRIM 3 + TRIMF 3 ≈
-5 ps (too close to zero to rely on: it can change sign with temperature or supply). Ring periods are about
-3.6 ns (tt), 5.0 ns (ss), 2.7 ns (ff). Real silicon adds random transistor mismatch (not simulated), so measure
-the LSB of every combination on your own chip with CAL.
+More combinations at tt: TRIM 3 + TRIMF 3 ≈ 195 ps, TRIM 2 + TRIMF 2 ≈ 217 ps, TRIM 2 + TRIMF 1 ≈ 378 ps, and with
+INV (negative LSBs) e.g. TRIM 1 + TRIMF 1 ≈ −15 ps, TRIM 0 + TRIMF 1 ≈ −63 ps. Values near zero can change sign
+with temperature or supply. Ring periods are about 3.6 ns (tt), 5.1 ns (ss), 2.7 ns (ff). Real silicon adds
+random transistor mismatch (not simulated), so measure the LSB of every combination on your own chip with CAL.
 
 **Always check the CAL result.** Normally the fast ring has the *larger* CAL count (LSB = Ts − Tf > 0). If a
 combination has the fast ring slower (LSB < 0), the phase detector triggers on the slow ring's *falling* edge
@@ -235,6 +235,23 @@ zero-offset run in the same mode. Without INV, a negative-LSB result is meaningl
 combination with the smallest |LSB| that stays clear of zero (it drifts with temperature and supply). PCB
 capacitance does not matter here: it only slows the START/STOP pin edges (a constant offset), the ring wiring
 is inside the die.
+
+### Transistor-level check of the whole asynchronous part
+
+The asynchronous part (START/STOP input buffers, edge-capture flops, ring enables, both rings, taps, counter
+clock muxes, both 24-bit ripple counters, phase detector, halt, overflow logic and the reset tree, plus the first
+gate of everything they drive) was simulated together in ngspice from the routed netlist with its extracted RC
+parasitics, the clock domain frozen in the armed state:
+
+- START→STOP from 1000 to 1750 ps in 50 ps steps: counts step once per LSB, monotonic, every result within one
+  LSB after the zero-offset correction. START and STOP on the same edge: clean HIT.
+- START/STOP edge times from 10 ps to 3 ns at the pin: identical results (the on-chip input buffer drives a long
+  wire, so every edge arrives at the capture flop with about 1 ns rise time anyway; that path delay is part of
+  the zero-offset).
+- Minimum pulse width at the pins: about 1.2 ns on START and 0.7 ns on STOP; shorter pulses are ignored, longer
+  ones give exactly the same result as a held level. The design expects START/STOP to stay high until DONE
+  (only the rising edge matters), so keep pulses comfortably long, e.g. from an echo comparator.
+- No glitches on the ring enables or counter clocks.
 
 ### Timing sign-off notes
 
