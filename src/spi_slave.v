@@ -12,7 +12,8 @@
  *
  * One 8-bit shift register serves both directions: every SCK rising edge
  * shifts MOSI in at the bottom and moves the next MISO bit to the top
- * (MISO = sh[7]). MISO changes ~3 clk cycles after the rising edge, long
+ * (MISO = sh[7]). MISO changes ~3 clk cycles after the rising edge (~6 for
+ * the first bit of a read byte, which is loaded 3 cycles after the address), long
  * after the master has sampled it, and is stable again well before the next
  * rising edge.
  *
@@ -49,7 +50,10 @@ module spi_slave (
   reg [7:0] sh;
   reg       first;     // next complete byte is the command byte
   reg       is_read;
-  reg       load;      // load rd_data into sh on the next clk cycle
+  reg [2:0] load;      // one-hot delay: rd_data is loaded into sh 3 clk cycles
+                       // after addr changes, so the read mux has 3 cycles to
+                       // settle (a 1-cycle path failed setup at ss/125C).
+                       // SCK <= clk/12 leaves plenty of time before MISO is used.
 
   wire       sck_rise = sel & sck_s & ~sck_q;
   wire [7:0] byte_in  = {sh[6:0], mosi_s};
@@ -65,17 +69,18 @@ module spi_slave (
       sh      <= 8'd0;
       first   <= 1'b1;
       is_read <= 1'b0;
-      load    <= 1'b0;
+      load    <= 3'd0;
       addr    <= 7'd0;
     end else begin
       sck_q <= sck_s;
-      load  <= 1'b0;
+      load  <= {load[1:0], 1'b0};
       if (!sel) begin
         bitn  <= 3'd0;
         first <= 1'b1;
         sh    <= 8'd0;
-      end else if (load) begin
-        sh <= rd_data;  // addr was updated last cycle
+        load  <= 3'd0;
+      end else if (load[2]) begin
+        sh <= rd_data;  // addr was updated 3 cycles ago
       end else if (sck_rise) begin
         sh   <= byte_in;
         bitn <= bitn + 1'b1;
@@ -84,10 +89,10 @@ module spi_slave (
             first   <= 1'b0;
             is_read <= byte_in[7];
             addr    <= byte_in[6:0];
-            load    <= byte_in[7];
+            load    <= {2'b00, byte_in[7]};
           end else begin
             addr <= addr + 1'b1;  // write: wr_en used the old addr this cycle
-            load <= is_read;
+            load <= {2'b00, is_read};
           end
         end
       end
