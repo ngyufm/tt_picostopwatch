@@ -227,20 +227,21 @@ the fast ring got its own trim (TRIMF): slow-trim × fast-trim gives 16 combinat
 −130 to +240 ps before mismatch, so leftover mismatch in either direction can be trimmed out on the real chip.
 
 Post-layout result for the submitted layout (ngspice, GF180 transistor models + the routed RC parasitics of
-both rings, 3.3 V, 25 °C; ring wiring 19.2 fF fast vs 25.2 fF slow), LSB = Ts − Tf in ps with the default
+both rings, 3.3 V, 25 °C; ring wiring 22.0 fF fast vs 24.5 fF slow), LSB = Ts − Tf in ps with the default
 TRIMF = 0:
 
-| TRIM (slow branch) | tt    | ss     | ff    |
-|--------------------|-------|--------|-------|
-| 0 (nand2)          | 60.5  | 81.1   | 48.1  |
-| 1 (nor2)           | 108.6 | 153.2  | 81.0  |
-| 2 (nor3)           | 501.0 | 718.1  | 367.8 |
-| 3 (nor4)           | 805.2 | 1157.5 | 590.3 |
+| TRIM (slow branch) | tt    | ss    | ff    |
+|--------------------|-------|-------|-------|
+| 0 (nand2)          | 123.9 | 177.2 | 90.4  |
+| 1 (nor2)           | 171.8 | 249.4 | 123.2 |
+| 2 (nor3)           | 358.3 | 515.4 | 261.5 |
+| 3 (nor4)           | 535.8 | 772.2 | 392.2 |
 
-More combinations at tt: TRIM 3 + TRIMF 3 ≈ 195 ps, TRIM 2 + TRIMF 2 ≈ 217 ps, TRIM 2 + TRIMF 1 ≈ 378 ps, and with
-INV (negative LSBs) e.g. TRIM 1 + TRIMF 1 ≈ −15 ps, TRIM 0 + TRIMF 1 ≈ −63 ps. Values near zero can change sign
-with temperature or supply. Ring periods are about 3.6 ns (tt), 5.1 ns (ss), 2.7 ns (ff). Real silicon adds
-random transistor mismatch (not simulated), so measure the LSB of every combination on your own chip with CAL.
+More combinations at tt: TRIM 1 + TRIMF 1 ≈ 23 ps, TRIM 3 + TRIMF 2 ≈ 174 ps, TRIM 2 + TRIMF 1 ≈ 209 ps, and
+with INV (negative LSBs) e.g. TRIM 0 + TRIMF 1 ≈ −25 ps, TRIM 3 + TRIMF 3 ≈ −155 ps. Values near zero (e.g.
+TRIM 2 + TRIMF 2 ≈ −3 ps) can change sign with temperature or supply: avoid them. Ring periods are about
+3.7–4.4 ns (tt), 5.2–6.2 ns (ss), 2.8–3.3 ns (ff). Real silicon adds random transistor mismatch (not
+simulated), so measure the LSB of every combination on your own chip with CAL (`stopwatch_tt.pick_trims()`).
 
 **Always check the CAL result.** Normally the fast ring has the *larger* CAL count (LSB = Ts − Tf > 0). If a
 combination has the fast ring slower (LSB < 0), the phase detector triggers on the slow ring's *falling* edge
@@ -285,11 +286,13 @@ parasitics, the clock domain frozen in the armed state:
 
 ### Timing sign-off notes
 
-The Tiny Tapeout GF180 flow signs off at the typical corner (tt, 25 °C, 3.3 V: +7.9 ns setup slack at 50 MHz).
-At the slow corner (ss, 125 °C, 3.0 V) STA still lists paths from the SPI address register / chip-select to the
-configuration registers and the SPI shift register. Those are multi-cycle by construction: the address is stable
-for many SCK edges before a write uses it, read data is loaded 3 clk cycles after the address changes, and
-CS_n only changes while SCK is idle. Every other path, including the window/coarse counter, meets timing.
+The Tiny Tapeout GF180 flow signs off at the typical corner (tt, 25 °C, 3.3 V: +9.0 ns setup slack at 50 MHz).
+At the slow corner (ss, 125 °C, 3.0 V) STA lists one path at −0.40 ns, from the counter-clear flop to the
+window/coarse counter. It is multi-cycle by construction: the clear is held for the whole ARM pulse (≥ 5 clk),
+and when it is released the counter is already 0 and does not step for another cycle. In other builds, paths
+from the SPI address / chip-select registers showed up there too; those are multi-cycle as well (the address is
+stable for many SCK edges before it is used, read data is loaded 3 clk cycles after the address changes, CS_n
+only changes while SCK is idle). All other paths meet timing at every corner.
 
 ## How to test
 
