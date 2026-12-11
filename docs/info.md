@@ -209,24 +209,34 @@ This version keeps the placer out of a reserved region and puts both rings there
 the fast ring got its own trim (TRIMF): slow-trim × fast-trim gives 16 combinations, with LSBs from about
 −130 to +240 ps before mismatch, so leftover mismatch in either direction can be trimmed out on the real chip.
 
-Post-layout result for this layout (ngspice, GF180 transistor models + the routed RC parasitics of both rings,
-3.3 V, 25 °C; wiring 22.2 fF fast ring vs 23.5 fF slow ring), LSB = Ts − Tf in ps with the default TRIMF = 0:
+Post-layout result for the submitted layout (ngspice, GF180 transistor models + the routed RC parasitics of
+both rings, 3.3 V, 25 °C; ring wiring 21.5 fF fast vs 24.3 fF slow), LSB = Ts − Tf in ps with the default
+TRIMF = 0:
 
 | TRIM (slow branch) | tt    | ss    | ff    |
 |--------------------|-------|-------|-------|
-| 0 (nand2)          | 35.6  | 51.8  | 25.0  |
-| 1 (nor2)           | 81.3  | 120.2 | 56.6  |
-| 2 (nor3)           | 244.5 | 352.7 | 178.1 |
-| 3 (nor4)           | 345.2 | 497.6 | 252.7 |
+| 0 (nand2)          | 68.4  | 96.1  | 50.8  |
+| 1 (nor2)           | 117.4 | 169.0 | 84.9  |
+| 2 (nor3)           | 248.3 | 354.8 | 182.9 |
+| 3 (nor4)           | 318.2 | 454.8 | 235.0 |
 
-Other usable combinations at tt: TRIM 2 + TRIMF 1 ≈ 98 ps, TRIM 3 + TRIMF 1 ≈ 199 ps. Ring periods are about
-3.7 ns (tt), 5.2 ns (ss), 2.8 ns (ff). Real silicon adds random transistor mismatch (not simulated), so measure
+Other positive combinations at tt: TRIM 2 + TRIMF 1 ≈ 111 ps, TRIM 3 + TRIMF 1 ≈ 181 ps, and TRIM 3 + TRIMF 3 ≈
+5 ps (too close to zero to rely on: it can change sign with temperature or supply). Ring periods are about
+3.6 ns (tt), 5.0 ns (ss), 2.7 ns (ff). Real silicon adds random transistor mismatch (not simulated), so measure
 the LSB of every combination on your own chip with CAL.
 
 **Always check the CAL result:** the fast ring must have the *larger* CAL count (LSB = Ts − Tf > 0). If it
 doesn't, the measurement still finishes with HIT set, but the result is meaningless (the phase detector then
 triggers on the slow ring's falling edge). `sw/tdc_convert.py` refuses such a calibration. Pick the
 combination with the smallest LSB that is still comfortably positive (it drifts with temperature and supply).
+
+### Timing sign-off notes
+
+The Tiny Tapeout GF180 flow signs off at the typical corner (tt, 25 °C, 3.3 V: +7.9 ns setup slack at 50 MHz).
+At the slow corner (ss, 125 °C, 3.0 V) STA still lists paths from the SPI address register / chip-select to the
+configuration registers and the SPI shift register. Those are multi-cycle by construction: the address is stable
+for many SCK edges before a write uses it, read data is loaded 3 clk cycles after the address changes, and
+CS_n only changes while SCK is idle. Every other path, including the window/coarse counter, meets timing.
 
 ## How to test
 
