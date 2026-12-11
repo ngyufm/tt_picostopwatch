@@ -313,6 +313,45 @@ If HIT never comes and OVF_FAST is set, or the CAL counts show the fast ring is 
 (or, over SPI, lower TRIMF). Ring periods
 drift with supply voltage and temperature (that's why it is precise, not accurate), so re-calibrate often.
 
+## Using it from a microcontroller
+
+`sw/stopwatch_tt.py` is a ready-to-use MicroPython driver for the Tiny Tapeout demo board (TT MicroPython SDK):
+copy it to the board (`mpremote cp sw/stopwatch_tt.py :`) and run `import stopwatch_tt; sw = stopwatch_tt.demo()`.
+It calibrates all 16 trim combinations, picks the smallest |LSB| ≥ 30 ps, measures the zero offset and a few
+intervals made by RP2 pin writes. The same file runs unchanged against the RTL simulation in `test/test.py`
+(test_micropython_driver). Python pin writes take microseconds, so for picosecond work drive START/STOP from your
+own hardware (`sw.measure_external()`) and use the script for setup, CAL and readout.
+
+The sequence, for any MCU:
+
+```
+power-up:   clk running; rst_n low >= 10 clk, then high; ARM=1, START=STOP=0, CAL=0, CS_n=1
+config:     (SPI mode 0, SCK <= clk/12, only while ARM=1) TRIMF 0x05, CFG 0x00, TXC/BLANK 0x03/0x04
+
+calibrate:  ARM=1; set TRIM (pins or CFG); CAL=1 (pin or CFG.CAL_SPI)
+            ARM=0; wait DONE                       # 2^16 clk = 1.31 ms at 50 MHz
+            Nf_cal = bytes 0..2, Ns_cal = bytes 3..5   # SEL=k, wait 2 clk, read uo  (or SPI 0x08..0x0D)
+            Tf = W/Nf_cal, Ts = W/Ns_cal  with W = 2^16 / f_clk
+            LSB = Ts - Tf; if LSB <= 0: other TRIM/TRIMF, or set INV (TRIMF bit 2) and use |LSB|
+            ARM=1; CAL=0
+
+offset:     ARM=1 -> 0; wait >= 5 clk; START and STOP from the SAME edge; wait DONE
+            offset = Ns*Ts - Nf*Tf                  # same TRIM/TRIMF/INV as the measurements
+
+measure:    ARM=1 (>= 5 clk), START=STOP=0
+            ARM=0; wait >= 5 clk                    # earlier edges are ignored
+            START rises ... STOP rises (keep both high)
+            wait DONE; status = byte 6
+              HIT      -> interval = Ns*Ts - Nf*Tf - offset    (bytes 0..5)
+              OVF_SLOW -> longer than ~31 ms: wait for STATUS2 bit 3, use coarse (SPI 0x10..0x13) * Tclk
+              OVF_FAST -> STOP > ~14 us before START, or a bad trim
+            optional: coarse = SPI 0x10..0x13 (+-1 clk cross-check)
+            repeat; re-calibrate when the temperature or supply changes
+
+pulse/echo: write TXC (TX_EN, TX_W, BLANK_UNIT) and BLANK, then "measure" without driving START:
+            the chip sends TX on uio[7] ~2 clk after ARM falls; STOP = your echo comparator
+```
+
 ## External hardware
 
 A signal source with two edges to compare (e.g. two outputs of a microcontroller, a pulse generator, or one

@@ -1189,3 +1189,127 @@ async def test_garbage_inputs(dut):
     after = await spi_read(dut, pins, R_CFG, 6)
     assert before == after, f"SPI garbage changed registers: {before} -> {after}"
     await check_normal("SPI garbage")
+
+
+# ----------------------------------------------------------------------------
+# The MicroPython demo-board driver (sw/stopwatch_tt.py), run unchanged against
+# this simulation through a fake DemoBoard (cocotb bridge/resume threads)
+# ----------------------------------------------------------------------------
+
+
+@cocotb.test(skip=GL)
+async def test_micropython_driver(dut):
+    """sw/stopwatch_tt.py drives the simulated chip exactly like it would the
+    real one on the demo board: SPI, CAL, zero offset, measurements, coarse
+    counter, sensor CAL."""
+    from cocotb._bridge import bridge, resume
+
+    import stopwatch_tt as drv
+
+    WRITE_NS = 200  # time one pin write takes (MicroPython takes ~10 us)
+    clock = Clock(dut.clk, CLK_PERIOD_NS, unit="ns")
+    cocotb.start_soon(clock.start())
+    dut.ena.value = 1
+    dut.ui_in.value = 0b100
+    dut.uio_in.value = 0b100
+    dut.rst_n.value = 1
+
+    @resume
+    async def write(sig, v):
+        sig.value = v
+        await Timer(WRITE_NS, unit="ns")
+
+    @resume
+    async def read(sig):
+        await Timer(1, unit="ns")
+        return int(sig.value)
+
+    @resume
+    async def wait_ns(ns):
+        await Timer(max(1, int(ns)), unit="ns")
+
+    @resume
+    async def now_ns():
+        return get_sim_time("ns")
+
+    class Port:
+        def __init__(self, sig, writable):
+            self.sig, self.shadow, self.writable = sig, 0, writable
+
+        @property
+        def value(self):
+            return read(self.sig) if not self.writable else self.shadow
+
+        @value.setter
+        def value(self, v):
+            self.shadow = int(v) & 0xFF
+            write(self.sig, self.shadow)
+
+        def __setitem__(self, bit, v):
+            self.value = (self.shadow & ~(1 << bit)) | ((1 if v else 0) << bit)
+
+    class Shuttle:
+        class _P:
+            def enable(self):
+                pass
+
+        def __getattr__(self, name):
+            assert name == "tt_um_ngyufm_stopwatch"
+            return Shuttle._P()
+
+    class FakeTT:
+        def __init__(self):
+            self.shuttle = Shuttle()
+            self.ui_in = Port(dut.ui_in, True)
+            self.uio_in = Port(dut.uio_in, True)
+            self.uo_out = Port(dut.uo_out, False)
+            self.uio_out = Port(dut.uio_out, False)
+            self.uio_oe_pico = type("OE", (), {"value": 0})()
+            self.auto_clocking_freq = CLK_HZ
+
+        def clock_project_PWM(self, hz):
+            pass  # the cocotb Clock is already running at CLK_HZ
+
+        def reset_project(self, on):
+            write(dut.rst_n, 0 if on else 1)
+
+    drv.HOOKS["sleep_us"] = lambda us: wait_ns(us * 1000)
+    drv.HOOKS["ticks_ms"] = lambda: int(now_ns() / 1e6)
+
+    @bridge
+    def run():
+        out = {}
+        sw = drv.Stopwatch(FakeTT())
+        out["version"] = sw.spi_read(drv.R_VERSION, 1)[0]
+        out["cal"] = sw.calibrate(trim=1, trimf=0, calw=0)
+        out["cal_neg"] = sw.calibrate(trim=0, trimf=3, calw=0)
+        try:
+            sw.check_cal()
+            out["neg_rejected"] = False
+        except RuntimeError:
+            out["neg_rejected"] = True
+        sw.calibrate(trim=1, trimf=0, calw=0)
+        out["offset"] = sw.zero_offset(n=2)
+        t0 = now_ns()
+        out["m0"] = sw.measure_python_edges(delay_us=0)
+        out["m1"] = sw.measure_python_edges(delay_us=1)
+        out["coarse"] = sw.coarse()
+        out["sns"] = sw.sensor_cal(a=0, b=1, calw=0)
+        out["regs"] = sw.spi_read(drv.R_CFG, 6)
+        out["elapsed_ns"] = now_ns() - t0
+        return out
+
+    o = await run()
+    window_ns = (1 << 10) * CLK_PERIOD_NS
+    dut._log.info(f"driver results: {o}")
+    assert o["version"] == VERSION
+    c = o["cal"]
+    assert abs(c.n_fast - window_ns / T_FAST_NS) <= 3 and abs(c.n_slow - window_ns / (T_FAST_NS + T_SLOW_EXTRA_NS[1])) <= 3
+    assert o["cal_neg"].lsb_ps < 0 and o["neg_rejected"]
+    # START then STOP from two consecutive writes: one write = WRITE_NS apart
+    lsb = c.lsb_ps
+    assert abs(o["m0"] - WRITE_NS * 1000) <= 1.05 * lsb + 1000 * 0.05, o["m0"]
+    assert abs(o["m1"] - (WRITE_NS + 1000) * 1000) <= 1.05 * lsb + 1000 * 0.05 + 2 * WRITE_NS * 1000, o["m1"]
+    a_cnt, b_cnt = o["sns"]
+    assert abs(a_cnt - window_ns / T_SNS_NS[0]) <= 3 and abs(b_cnt - window_ns / T_SNS_NS[1]) <= 3
+    assert o["regs"][2] == 0x04 and o["regs"][3:] == [0, 0, 0], "driver leaves SNS / TXC / BLANK / TRIMF at defaults"

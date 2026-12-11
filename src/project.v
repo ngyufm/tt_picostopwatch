@@ -263,6 +263,13 @@ module tt_um_ngyufm_stopwatch (
   // path failed setup at ss/125C). Everything therefore starts and stops one
   // cycle later, which only shifts the coarse count by a constant.
   reg  cnt_inc_q;
+
+  // The 32-bit increment is split in two 16-bit halves: the upper half steps
+  // when the lower half wraps, using a REGISTERED "lower half is all ones"
+  // flag, so the longest carry chain is 16 bits (a 32-bit chain failed setup
+  // at ss/125C). The count is exactly the same as a plain 32-bit counter.
+  reg         lo_ones_q;  // cal_cnt[15:0] == 16'hFFFF
+  wire [15:0] cnt_lo_next = cal_cnt[15:0] + 16'd1;
   wire cnt_inc      = cnt_inc_q & ~cnt_ovf;
   wire cal_done_set = cal_bit & (cal_cnt[3:0] == 4'hF);
   wire cnt_inc_d    = mode_cal ? ~cal_done & ~(cnt_inc & cal_done_set)
@@ -299,6 +306,7 @@ module tt_um_ngyufm_stopwatch (
       tx_q        <= 1'b0;
       stop_open_q <= 1'b0;
       cnt_inc_q   <= 1'b0;
+      lo_ones_q   <= 1'b0;
     end else if (cnt_clr_q) begin
       cal_cnt     <= 0;
       cal_run     <= 1'b0;
@@ -306,9 +314,14 @@ module tt_um_ngyufm_stopwatch (
       tx_q        <= 1'b0;
       stop_open_q <= 1'b0;
       cnt_inc_q   <= 1'b0;
+      lo_ones_q   <= 1'b0;
     end else begin
       cnt_inc_q <= cnt_inc_d;
-      if (cnt_inc) cal_cnt <= cal_cnt + 1'b1;
+      if (cnt_inc) begin
+        cal_cnt[15:0] <= cnt_lo_next;
+        lo_ones_q     <= (cnt_lo_next == 16'hFFFF);
+        if (lo_ones_q) cal_cnt[CALC_W-1:16] <= cal_cnt[CALC_W-1:16] + 1'b1;
+      end
       if (mode_cal) begin
         if (cnt_inc) begin
           cal_run <= ~cal_bit;

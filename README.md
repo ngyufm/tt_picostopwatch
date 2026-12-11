@@ -25,6 +25,7 @@ temperature/supply estimation, a ring-monitor output, a Nutt-style coarse clk co
 | `src/config.json` | LibreLane config; `RSZ_DONT_TOUCH_RX = "ringosc"` protects the rings |
 | `test/` | cocotb tests; `gf180_cells_sim.v` gives the cells realistic delays for RTL sim |
 | `sw/tdc_convert.py` | CAL + TDC readings → periods, LSB and interval in ps |
+| `sw/stopwatch_tt.py` | MicroPython driver + demo for the Tiny Tapeout demo board (also run against the RTL sim) |
 | `fpga/` | Tang Primer 20K wrapper, constraints, Makefile and UART host monitor |
 
 ## Running the tests
