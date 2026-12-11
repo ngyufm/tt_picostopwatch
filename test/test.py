@@ -366,7 +366,7 @@ async def test_spi_registers(dut):
     assert await spi_read(dut, pins, R_COARSE, 4) == [0, 0, 0, 1 << ST2_STOP_EN], "idle; BLANK=0 -> STOP enabled"
     assert await spi_read(dut, pins, 0x06, 1) == [0], "unused addresses read 0"
     await spi_write(dut, pins, R_TRIMF, [0xFF])
-    assert await spi_read(dut, pins, R_TRIMF, 1) == [0x03], "TRIMF has 2 bits"
+    assert await spi_read(dut, pins, R_TRIMF, 1) == [0x07], "TRIMF has 3 bits"
     await spi_write(dut, pins, R_TRIMF, [0x00])
     assert await spi_read(dut, pins, 0x14, 1) == [0]
 
@@ -959,22 +959,33 @@ async def test_fast_ring_trim(dut):
         assert r.flag("hit") and abs(est - d) <= tdc_tol_ps(cal, d)
 
     # slow trim 0 (nand2) against fast trim 3 (nor3): the fast ring is now the
-    # slower one. CAL shows it (negative LSB, which tdc_convert rejects), and
-    # a measurement still ends (DONE) - but its HIT is meaningless: the
-    # sampled phase drifts the other way and crosses the slow ring's falling
-    # edge, which looks like a catch-up.
+    # SLOWER one. CAL shows it (negative LSB). In normal mode the result would
+    # be meaningless (tdc_convert rejects it); with INV (TRIMF[2]) the phase
+    # detector's trigger on the slow ring's falling edge is used and the rings
+    # stop at once, so the chip still measures with resolution |LSB|.
     _, cal_neg = await calibrate(dut, pins, 0)
-    dut._log.info(f"TRIMF=3, trim=0: LSB {cal_neg.lsb_ps:.1f} ps (negative = unusable combination)")
+    dut._log.info(f"TRIMF=3, trim=0: LSB {cal_neg.lsb_ps:.1f} ps (fast ring slower)")
     assert cal_neg.lsb_ps < 0
     try:
         tc.check_calibration(cal_neg)
-        raise AssertionError("tdc_convert must reject a negative LSB")
+        raise AssertionError("tdc_convert must reject a negative LSB in normal mode")
     except ValueError:
         pass
+    tc.check_calibration(cal_neg, inverted=True)
+    await spi_write(dut, pins, R_TRIMF, [0x04 | 3])  # INV + fast trim 3
     pins.trim = 0
-    r = await measure(dut, pins, 1000, max_cycles=3000)
-    dut._log.info(f"negative LSB measurement: {r.flags()} fast={r.fast}")
-    assert r.flag("done")
+    off = await tdc_offset(dut, pins, cal_neg)
+    lsb = abs(cal_neg.lsb_ps)
+    ests = []
+    for d in [0, 333, 1234, 2999, 7777, 25_000, 123_456] + list(range(2000, 2000 + int(3 * lsb), 37)):
+        r = await measure(dut, pins, d)
+        est = tc.interval_ps(r.slow, r.fast, cal_neg) - off
+        ests.append((d, est))
+        assert r.flag("hit") and not r.flag("ovf_fast"), r.flags()
+        assert abs(est - d) <= 1.05 * lsb + 1 + 10e-6 * d, f"INV mode: {d} ps -> {est:.1f} ps (LSB {lsb:.1f})"
+    dut._log.info("INV mode: " + ", ".join(f"{d}->{e:.0f}" for d, e in ests[:7]) + " ps")
+    sweep = [e for d, e in ests[7:]]
+    assert all(b >= a - 0.5 for a, b in zip(sweep, sweep[1:])), "INV mode must be monotonic"
     pins.arm = 1
     pins.apply()
     await spi_write(dut, pins, R_TRIMF, [0])

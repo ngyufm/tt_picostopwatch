@@ -114,18 +114,22 @@ def calibrate(n_slow: int, n_fast: int, clk_hz: float = DEFAULT_CLK_HZ,
     return Calibration(t_slow_ps=window_ps / n_slow, t_fast_ps=window_ps / n_fast)
 
 
-def check_calibration(cal: Calibration) -> None:
-    """Raise ValueError if this trim combination cannot measure.
+def check_calibration(cal: Calibration, inverted: bool = False) -> None:
+    """Raise ValueError if this trim combination cannot measure in this mode.
 
-    The 'fast' ring must really be faster (LSB > 0). If wiring mismatch makes
-    it slower, the phase detector still reports a HIT (the sampled phase
-    drifts the other way and crosses the slow ring's falling edge), but the
-    result is meaningless - so it must be caught here, from the CAL counts.
+    Normal mode needs the 'fast' ring to really be faster (LSB = Ts - Tf > 0).
+    If it is slower, the phase detector fires on the slow ring's falling edge
+    instead; that is only a valid measurement with the INV bit set (TRIMF[2],
+    which stops the rings at that edge). Inverted mode needs LSB < 0.
+    The interval formula is the same in both modes; the resolution is |LSB|
+    and the zero-offset calibration must be done in the same mode.
     """
-    if cal.lsb_ps <= 0:
+    if not inverted and cal.lsb_ps <= 0:
         raise ValueError(
             f"LSB = {cal.lsb_ps:.1f} ps: the fast ring is not faster than the slow ring at this "
-            "trim combination - increase the slow trim (TRIM) or decrease the fast trim (TRIMF)")
+            "trim combination - increase TRIM, decrease TRIMF, or set INV (TRIMF[2])")
+    if inverted and cal.lsb_ps >= 0:
+        raise ValueError(f"LSB = {cal.lsb_ps:.1f} ps: INV mode needs the fast ring to be the slower one")
 
 
 def interval_ps(n_slow: int, n_fast: int, cal: Calibration, offset_ps: float = 0.0) -> float:

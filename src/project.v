@@ -119,6 +119,8 @@ module tt_um_ngyufm_stopwatch (
   //              (TX mode: after the TX edge). 0 = no blanking.
   //   0x05 TRIMF: [1:0] fast-ring trim (0 inv = reference, 1 nand2, 2 nor2,
   //              3 nor3). Lets you compensate wiring mismatch between the rings.
+  //              [2] INV: inverted mode, for a chip/trim where the "fast" ring is
+  //              actually SLOWER (CAL: Tf > Ts). See the phase detector below.
   // ------------------------------------------------------------------
   wire       spi_wr;
   wire [6:0] spi_addr;
@@ -130,7 +132,7 @@ module tt_um_ngyufm_stopwatch (
   reg [4:0] r_sns;
   reg [7:0] r_txc;
   reg [7:0] r_blank;
-  reg [1:0] r_trimf;
+  reg [2:0] r_trimf;
   always @(posedge clk or negedge rst_n_s)
     if (!rst_n_s) begin
       r_cfg   <= 8'h60;
@@ -138,7 +140,7 @@ module tt_um_ngyufm_stopwatch (
       r_sns   <= 5'h04;  // A = inv ring, B = nor4 ring, sensor mode off
       r_txc   <= 8'h00;
       r_blank <= 8'h00;
-      r_trimf <= 2'd0;
+      r_trimf <= 3'd0;
     end else if (spi_wr) begin
       case (spi_addr)
         7'h00: r_cfg   <= spi_wdata;
@@ -148,13 +150,14 @@ module tt_um_ngyufm_stopwatch (
         7'h02: r_sns   <= spi_wdata[4:0];
         7'h03: r_txc   <= spi_wdata;
         7'h04: r_blank <= spi_wdata;
-        7'h05: r_trimf <= spi_wdata[1:0];
+        7'h05: r_trimf <= spi_wdata[2:0];
         default: ;
       endcase
     end
 
   wire [1:0] trim     = r_cfg[2] ? r_cfg[1:0] : trim_pin;  // slow ring
-  wire [1:0] trim_f   = r_trimf;                            // fast ring
+  wire [1:0] trim_f   = r_trimf[1:0];                       // fast ring
+  wire       pd_inv   = r_trimf[2];                         // inverted mode
   wire       cal_spi  = r_cfg[3];
   wire [3:0] calw     = (r_cfg[7:4] > 4'd10) ? 4'd10 : r_cfg[7:4];
   wire [2:0] mon_src  = r_mon[2:0];
@@ -355,7 +358,15 @@ module tt_um_ngyufm_stopwatch (
 
   wire ovf_fast = fast_cnt[FAST_OVF_B] & ~mode_cal;  // fast never caught up
   wire ovf_slow = slow_cnt[SLOW_OVF_B] & ~mode_cal;  // interval far too long
-  wire halt     = halt_q | ovf_fast | ovf_slow;
+  // Inverted mode (pd_inv, Tf > Ts): the fast edge now DRIFTS AWAY from the
+  // slow edge, and the same 1,1,0 sample pattern marks the fast edge passing
+  // the slow ring's FALLING edge - a deterministic point, so the result is
+  // still Ns*Ts - Nf*Tf + const (resolution |Ts - Tf|, the constant is removed
+  // by the zero-offset calibration). But there the NEXT slow rising edge is
+  // ~Ts/2 after `hit`, i.e. right where halt_q would stop the rings - so in
+  // this mode the rings are stopped by `hit` itself (static config bit AND a
+  // flop: glitch-free).
+  wire halt     = halt_q | (pd_inv & hit) | ovf_fast | ovf_slow;
 
   // Each term is a flop output that changes at most once per measurement,
   // so these enables do not glitch.
@@ -496,7 +507,7 @@ module tt_um_ngyufm_stopwatch (
       7'h02:      spi_rdata = {3'b000, r_sns};
       7'h03:      spi_rdata = r_txc;
       7'h04:      spi_rdata = r_blank;
-      7'h05:      spi_rdata = {6'd0, r_trimf};
+      7'h05:      spi_rdata = {5'd0, r_trimf};
       7'h07:      spi_rdata = VERSION;
       7'b0001???: spi_rdata = rb[spi_addr[2:0]];
       7'h10:      spi_rdata = cal_cnt[7:0];

@@ -144,7 +144,7 @@ CS_n, SCK and MOSI are oversampled by `clk`, so `clk` must be running.
 | 0x02      | SNS      | [1:0] SNS_A, [3:2] SNS_B, [4] SNS_EN. Reset 0x04 (A = inv, B = nor4, off) |
 | 0x03      | TXC      | [0] TX_EN (pulse/echo mode, uio[7] = TX output), [1] TX_POL (1 = idle high, pulse low), [3:2] BLANK_UNIT: 1 / 16 / 256 / 4096 clk, [7:4] TX_W: TX pulse = 2^TX_W clk. Reset 0x00 |
 | 0x04      | BLANK    | STOP ignored until BLANK × unit clk cycles after START (TX mode: after the TX edge); 0 = off. Reset 0x00 |
-| 0x05      | TRIMF    | [1:0] fast-ring trim: 0 inv (default, the reference), 1 nand2, 2 nor2, 3 nor3. Reset 0x00 |
+| 0x05      | TRIMF    | [1:0] fast-ring trim: 0 inv (default, the reference), 1 nand2, 2 nor2, 3 nor3; [2] INV: inverted mode for a combination where the "fast" ring is the slower one. Reset 0x00 |
 | 0x07      | VERSION  | 0x03 (read only) |
 | 0x08–0x0F | RESULT   | the 8 result bytes, same order as SEL 0–7 (read only) |
 | 0x10–0x12 | COARSE   | coarse clk counter [7:0] [15:8] [21:16] (CAL mode: the window counter, 2^N + 16 when done) |
@@ -225,10 +225,16 @@ Other positive combinations at tt: TRIM 2 + TRIMF 1 ≈ 111 ps, TRIM 3 + TRIMF 1
 3.6 ns (tt), 5.0 ns (ss), 2.7 ns (ff). Real silicon adds random transistor mismatch (not simulated), so measure
 the LSB of every combination on your own chip with CAL.
 
-**Always check the CAL result:** the fast ring must have the *larger* CAL count (LSB = Ts − Tf > 0). If it
-doesn't, the measurement still finishes with HIT set, but the result is meaningless (the phase detector then
-triggers on the slow ring's falling edge). `sw/tdc_convert.py` refuses such a calibration. Pick the
-combination with the smallest LSB that is still comfortably positive (it drifts with temperature and supply).
+**Always check the CAL result.** Normally the fast ring has the *larger* CAL count (LSB = Ts − Tf > 0). If a
+combination has the fast ring slower (LSB < 0), the phase detector triggers on the slow ring's *falling* edge
+instead of a catch-up. That point is just as deterministic, so set **INV** (TRIMF bit 2): the rings then stop
+right at that edge (in normal mode they stop half a period later, which would race the slow ring's next rising
+edge) and the chip measures with resolution |LSB|, using the same formula `Ns·Ts − Nf·Tf − offset`. Do the
+zero-offset run in the same mode. Without INV, a negative-LSB result is meaningless (HIT is still set), and
+`sw/tdc_convert.py` refuses it. So whichever ring ends up faster on your chip, it can measure. Pick the
+combination with the smallest |LSB| that stays clear of zero (it drifts with temperature and supply). PCB
+capacitance does not matter here: it only slows the START/STOP pin edges (a constant offset), the ring wiring
+is inside the die.
 
 ### Timing sign-off notes
 
