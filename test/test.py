@@ -363,12 +363,12 @@ async def test_spi_registers(dut):
     assert await spi_read(dut, pins, R_CFG, 6) == REG_RESET, "reset values"
     assert await spi_read(dut, pins, R_VERSION, 1) == [VERSION]
     assert (int(dut.uio_out.value) >> 6) & 1 == 0, "monitor off after reset"
-    assert await spi_read(dut, pins, R_COARSE, 4) == [0, 0, 0, 1 << ST2_STOP_EN], "idle; BLANK=0 -> STOP enabled"
+    assert await spi_read(dut, pins, R_COARSE, 5) == [0, 0, 0, 0, 1 << ST2_STOP_EN], "idle; BLANK=0 -> STOP enabled"
     assert await spi_read(dut, pins, 0x06, 1) == [0], "unused addresses read 0"
     await spi_write(dut, pins, R_TRIMF, [0xFF])
     assert await spi_read(dut, pins, R_TRIMF, 1) == [0x07], "TRIMF has 3 bits"
     await spi_write(dut, pins, R_TRIMF, [0x00])
-    assert await spi_read(dut, pins, 0x14, 1) == [0]
+    assert await spi_read(dut, pins, 0x15, 1) == [0]
 
     # TX output: uio[7] is an output only while TX_EN = 1; idle level = TX_POL
     await spi_write(dut, pins, R_TXC, [0x01])
@@ -520,9 +520,9 @@ T_CLK_PS = CLK_PERIOD_NS * 1000
 
 
 async def read_coarse(dut, pins):
-    """Coarse counter (SPI 0x10..0x12) and status2 (0x13)."""
-    b = await spi_read(dut, pins, R_COARSE, 4)
-    return le(b[:3]), b[3]
+    """Coarse counter (SPI 0x10..0x13, 32 bits) and status2 (0x14)."""
+    b = await spi_read(dut, pins, R_COARSE, 5)
+    return le(b[:4]), b[4]
 
 
 async def wait_done_long(dut, max_ns, chunk_ns=10_000):
@@ -750,7 +750,7 @@ async def test_stop_blanking(dut):
     pins.trim = 1
     off = await tdc_offset(dut, pins, cal)
 
-    echoes = [300_000, 3_000_000, 5_000_000, 8_000_000, 90_000_000]
+    echoes = [300_000, 3_000_000, 5_000_000, 8_000_000, 90_000_000, 1_400_000_000]
     ks = []
     for unit, blank, ech, expect in [
         (0, 0, echoes, 300_000),  # no blanking: first echo
@@ -760,12 +760,13 @@ async def test_stop_blanking(dut):
         (1, 7, echoes, 3_000_000),  # 7 * 16 clk = 2.24 us
         (1, 10, echoes, 5_000_000),  # 3.2 us
         (2, 1, echoes, 8_000_000),  # 256 clk = 5.12 us
-        (3, 1, echoes, 90_000_000),  # 4096 clk = 81.92 us
+        (2, 255, echoes, 1_400_000_000),  # 255 * 256 clk = 1.3056 ms
+        (3, 1, echoes, 1_400_000_000),  # 65536 clk = 1.31072 ms
     ]:
-        r, coarse, st2, _ = await tx_run(dut, pins, ech, tx_w=1, blank_unit=unit, blank=blank)
+        r, coarse, st2, _ = await tx_run(dut, pins, ech, tx_w=1, blank_unit=unit, blank=blank, max_ns=1_600_000)
         est = tc.interval_ps(r.slow, r.fast, cal) - off
         dut._log.info(
-            f"unit {unit} BLANK {blank:3d}: blanked for {blank * 16**unit * CLK_PERIOD_NS / 1e3:7.2f} us -> "
+            f"unit {unit} BLANK {blank:3d}: blanked for {blank * [1, 16, 256, 65536][unit] * CLK_PERIOD_NS / 1e3:8.2f} us -> "
             f"echo at {est / 1e3:9.3f} ns (expected {expect / 1e3:.3f}), coarse {coarse}"
         )
         assert r.flag("hit") and abs(est - expect) <= tdc_tol_ps(cal, expect)
@@ -902,7 +903,7 @@ async def test_trim_override_and_mode_latching(dut):
 @cocotb.test(skip=GL)
 async def test_long_interval_overflows(dut):
     """START without STOP for > 2^23 slow laps (~46 ms): the chip gives up
-    with ovf_slow + DONE; the coarse counter saturates at 2^21 clk."""
+    with ovf_slow + DONE; the coarse counter keeps counting (saturation at 2^31 checked by preloading)."""
     pins = await reset(dut, trim=0)
     await arm(dut, pins)
     pins.start = 1
@@ -921,7 +922,25 @@ async def test_long_interval_overflows(dut):
     dut._log.info(f"overflow after ~{t_ms:.1f} ms sim time: slow={r.slow} fast={r.fast} {r.flags()} coarse={coarse} st2={st2:02x}")
     assert r.flag("ovf_slow") and r.flag("done") and not r.flag("hit") and not r.flag("ovf_fast")
     assert r.slow == 1 << 23 and r.fast == 0
-    assert coarse == 1 << 21 and st2 & (1 << ST2_OVF)
+    # the coarse counter does NOT stop with the rings: it keeps counting to STOP
+    assert coarse > 2_000_000 and not st2 & (1 << ST2_OVF), "coarse still counting after OVF_SLOW"
+    await ClockCycles(dut.clk, 1000)
+    c3, _ = await read_coarse(dut, pins)
+    assert c3 > coarse
+    # 2^31 clk (~43 s) is too long to simulate: preload the counter just below
+    # 2^31 (a deposit, the RTL keeps counting from there) and check that it
+    # saturates exactly at 2^31 with the overflow bit
+    dut.user_project.cal_cnt.value = (1 << 31) - 100
+    await ClockCycles(dut.clk, 300)
+    c4, st2 = await read_coarse(dut, pins)
+    dut._log.info(f"coarse after preload to 2^31-100: {c4:#x}, status2 {st2:02x}")
+    assert c4 == 1 << 31 and st2 & (1 << ST2_OVF)
+    # STOP now: the counter stays saturated, STOP is seen
+    pins.stop = 1
+    pins.apply()
+    await ClockCycles(dut.clk, 10)
+    c5, st2 = await read_coarse(dut, pins)
+    assert c5 == 1 << 31 and st2 & (1 << ST2_STOP_S)
     assert get_sim_time("ns") - t0 > 40_000_000
 
 

@@ -31,7 +31,7 @@
  *     and supply estimate.
  *   - Ring monitor output (uio[6]): any ring divided by 2^1..2^10.
  *   - Coarse clk counter (Nutt-style): counts clk cycles from START to STOP
- *     (22 bits, 20 ns steps, up to ~42 ms) as an independent coarse result
+ *     (32 bits, 20 ns steps, up to ~43 s) as an independent coarse result
  *     next to the Vernier rings.
  *   - Pulse/echo mode (uio[7]): the chip itself sends a TX pulse (internal
  *     START) and times the echo on the STOP pin: one-wire measurements down a
@@ -63,7 +63,7 @@ module tt_um_ngyufm_stopwatch (
   // Parameters
   // ------------------------------------------------------------------
   localparam CNT_W      = 24;  // width of each ring's ripple counter
-  localparam CALC_W     = 22;  // CAL window (max 2^20 + 15) / coarse counter (sat. at 2^21)
+  localparam CALC_W     = 32;  // CAL window (max 2^20 + 15) / coarse counter (sat. at 2^31)
   localparam FAST_OVF_B = 12;  // no catch-up after 2^12 fast laps -> give up
   localparam SLOW_OVF_B = 23;  // interval > 2^23 slow laps (~45 ms) -> give up
   localparam MON_W      = 10;  // ring monitor divider: /2 .. /1024
@@ -113,7 +113,7 @@ module tt_um_ngyufm_stopwatch (
   //              sensor ring B (in the "slow" counter); the TDC rings stay off.
   //   0x03 TXC : [0] TX_EN (pulse/echo mode, uio[7] becomes the TX output)
   //              [1] TX_POL (1 = idle high, pulse low)
-  //              [3:2] BLANK_UNIT: 1, 16, 256, 4096 clk cycles
+  //              [3:2] BLANK_UNIT: 1, 16, 256, 65536 clk cycles
   //              [7:4] TX_W: TX pulse width = 2^TX_W clk cycles
   //   0x04 BLANK: STOP is ignored until BLANK * unit clk cycles after START
   //              (TX mode: after the TX edge). 0 = no blanking.
@@ -243,7 +243,8 @@ module tt_um_ngyufm_stopwatch (
   //   where the count goes 0 -> 1 and lasts 2^TX_W cycles (it ends early if
   //   the echo arrives before that - use BLANK to prevent it), so
   //   coarse = interval / Tclk + const.
-  //   Saturates at 2^21 (~42 ms at 50 MHz) = coarse overflow.
+  //   Saturates at 2^31 (~43 s at 50 MHz) = coarse overflow. It keeps counting
+  //   after the rings give up (OVF_SLOW + DONE, ~31-46 ms) until STOP arrives.
   //
   // STOP blanking: stop_open_q rises once the count reaches BLANK * unit;
   //   until then STOP edges are ignored (only if BLANK != 0).
@@ -282,10 +283,10 @@ module tt_um_ngyufm_stopwatch (
   reg       cnt_unit_hi;  // count in units >= 256
   always @(*) begin
     case (blank_u)
-      2'd0: begin cnt_unit = cal_cnt[7:0];   cnt_unit_hi = |cal_cnt[21:8];  end
-      2'd1: begin cnt_unit = cal_cnt[11:4];  cnt_unit_hi = |cal_cnt[21:12]; end
-      2'd2: begin cnt_unit = cal_cnt[15:8];  cnt_unit_hi = |cal_cnt[21:16]; end
-      default: begin cnt_unit = cal_cnt[19:12]; cnt_unit_hi = |cal_cnt[21:20]; end
+      2'd0: begin cnt_unit = cal_cnt[7:0];   cnt_unit_hi = |cal_cnt[31:8];  end
+      2'd1: begin cnt_unit = cal_cnt[11:4];  cnt_unit_hi = |cal_cnt[31:12]; end
+      2'd2: begin cnt_unit = cal_cnt[15:8];  cnt_unit_hi = |cal_cnt[31:16]; end
+      default: begin cnt_unit = cal_cnt[23:16]; cnt_unit_hi = |cal_cnt[31:24]; end
     endcase
   end
   wire blank_over = cnt_unit_hi | (cnt_unit >= r_blank);
@@ -499,7 +500,7 @@ module tt_um_ngyufm_stopwatch (
   //   0x00..0x05 configuration registers
   //   0x07       VERSION
   //   0x08..0x0F the 8 result bytes (same order as SEL 0..7)
-  //   0x10..0x12 coarse counter (CAL mode: window counter), 0x13 status2
+  //   0x10..0x13 coarse counter (CAL mode: window counter), 0x14 status2
   always @(*) begin
     casez (spi_addr)
       7'h00:      spi_rdata = r_cfg;
@@ -512,8 +513,9 @@ module tt_um_ngyufm_stopwatch (
       7'b0001???: spi_rdata = rb[spi_addr[2:0]];
       7'h10:      spi_rdata = cal_cnt[7:0];
       7'h11:      spi_rdata = cal_cnt[15:8];
-      7'h12:      spi_rdata = {2'b00, cal_cnt[21:16]};
-      7'h13:      spi_rdata = status2;
+      7'h12:      spi_rdata = cal_cnt[23:16];
+      7'h13:      spi_rdata = cal_cnt[31:24];
+      7'h14:      spi_rdata = status2;
       default:    spi_rdata = 8'h00;
     endcase
   end

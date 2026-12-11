@@ -142,13 +142,13 @@ CS_n, SCK and MOSI are oversampled by `clk`, so `clk` must be running.
 | 0x00      | CFG      | [1:0] TRIM_SPI, [2] TRIM_SRC (1 = use TRIM_SPI instead of the pins), [3] CAL_SPI (OR'd with the CAL pin), [7:4] CALW: CAL window = 2^(10+min(CALW,10)) clk cycles. Reset 0x60 (2^16) |
 | 0x01      | MON      | [2:0] MON_SRC: 0 off, 1 TDC fast ring, 2 TDC slow ring, 4–7 sensor ring 0–3; [7:4] MON_DIV (values above 9 are stored as 9). Reset 0x00 |
 | 0x02      | SNS      | [1:0] SNS_A, [3:2] SNS_B, [4] SNS_EN. Reset 0x04 (A = inv, B = nor4, off) |
-| 0x03      | TXC      | [0] TX_EN (pulse/echo mode, uio[7] = TX output), [1] TX_POL (1 = idle high, pulse low), [3:2] BLANK_UNIT: 1 / 16 / 256 / 4096 clk, [7:4] TX_W: TX pulse = 2^TX_W clk. Reset 0x00 |
+| 0x03      | TXC      | [0] TX_EN (pulse/echo mode, uio[7] = TX output), [1] TX_POL (1 = idle high, pulse low), [3:2] BLANK_UNIT: 1 / 16 / 256 / 65536 clk, [7:4] TX_W: TX pulse = 2^TX_W clk. Reset 0x00 |
 | 0x04      | BLANK    | STOP ignored until BLANK × unit clk cycles after START (TX mode: after the TX edge); 0 = off. Reset 0x00 |
 | 0x05      | TRIMF    | [1:0] fast-ring trim: 0 inv (default, the reference), 1 nand2, 2 nor2, 3 nor3; [2] INV: inverted mode for a combination where the "fast" ring is the slower one. Reset 0x00 |
 | 0x07      | VERSION  | 0x03 (read only) |
 | 0x08–0x0F | RESULT   | the 8 result bytes, same order as SEL 0–7 (read only) |
-| 0x10–0x12 | COARSE   | coarse clk counter [7:0] [15:8] [21:16] (CAL mode: the window counter, 2^N + 16 when done) |
-| 0x13      | STATUS2  | bit2 coarse overflow (≥ 2^21 clk), bit3 STOP seen (synchronised), bit4 START seen (synchronised), bit5 STOP enabled (blanking over), bit6 TX pulse active, bit7 TX mode |
+| 0x10–0x13 | COARSE   | coarse clk counter [7:0] [15:8] [23:16] [31:24] (CAL mode: the window counter, 2^N + 16 when done) |
+| 0x14      | STATUS2  | bit2 coarse overflow (≥ 2^31 clk), bit3 STOP seen (synchronised), bit4 START seen (synchronised), bit5 STOP enabled (blanking over), bit6 TX pulse active, bit7 TX mode |
 
 Like TRIM and CAL, change CFG/SNS/TXC/BLANK/TRIMF only while ARM=1. CAL_SPI, SNS_EN and TX_EN are latched while ARM is
 high. CAL wins over TX_EN.
@@ -178,11 +178,28 @@ ring only runs during a measurement or CAL. Don't monitor a sensor ring while yo
 
 ### Coarse counter (Nutt-style)
 
-A 22-bit counter in the `clk` domain counts clock cycles from the (synchronised) START to the (synchronised)
-STOP: `coarse ≈ interval / Tclk ± 1`, up to 2^21 cycles (~42 ms at 50 MHz, then it saturates and sets the
-overflow bit). The Vernier result alone already covers the whole interval, so this is an independent cross-check
-that tells you which clock period you are in, with an absolute scale set by your (TCXO) clock rather than by the
-ring calibration. Read it over SPI (0x10–0x12) after DONE.
+A 32-bit counter in the `clk` domain counts clock cycles from the (synchronised) START to the (synchronised)
+STOP: `coarse ≈ interval / Tclk ± 1`, up to 2^31 cycles (~43 s at 50 MHz, then it saturates and sets the
+overflow bit). Up to ~31–46 ms the Vernier result covers the same interval, so the coarse count is an
+independent cross-check with an absolute scale set by your (TCXO) clock rather than by the ring calibration.
+Beyond that the rings give up (OVF_SLOW + DONE) but the coarse counter keeps counting until STOP: for long
+intervals, wait for STATUS2 bit 3 (STOP seen) instead of DONE. Read it over SPI (0x10–0x13).
+
+### Working range (50 MHz clk, 3.3 V)
+
+| Quantity | Value |
+|----------|-------|
+| Vernier, positive intervals | up to 2^23 slow laps: ~31–37 ms (tt), ~44–53 ms (ss), ~23–28 ms (ff) |
+| Vernier, negative (STOP before START) | down to ~−14.6 µs (tt), 4096 fast laps in total |
+| Vernier LSB | see the ring table below (pin trims 60–805 ps at tt; finer combinations with TRIMF/INV) |
+| Coarse counter | 0 … 2^31 clk ≈ 43 s, ±1 clk (20 ns), scale = your clk |
+| Min. pulse width at the pins | ~1.2 ns START, ~0.7 ns STOP |
+| Dead time | catch-up ≤ Ts/LSB laps after STOP (~0.2 µs at TRIM 0) + a few clk for DONE + readout/ARM |
+| TX pulse / STOP blanking | 2^0 … 2^15 clk / up to 255 × 65536 clk ≈ 334 ms |
+
+Precision is best for short intervals: for long ones the period calibration (≈3 ppm with the default 2^16
+CAL window, ≈0.2 ppm with 2^20) and ring jitter accumulating over the laps dominate (not simulated; expect
+tens of ps at 1 µs growing to ns at tens of ms). The coarse counter anchors long intervals to the clock.
 
 ### Pulse/echo mode (one-wire)
 
@@ -196,7 +213,7 @@ in simulation).
 
 If an echo arrives while the TX pulse is still high, the pulse ends early. Use STOP blanking to prevent that and
 to skip transducer ringing or near reflections: with BLANK ≠ 0, STOP edges are ignored until BLANK × unit clk
-cycles after the TX edge (or, without TX mode, after START). An edge right at the end of the blanking time may or
+cycles after the TX edge (or, without TX mode, after START); units 1, 16, 256 or 65536 clk. An edge right at the end of the blanking time may or
 may not be accepted. Use a clean, fast edge on STOP (an external comparator), because the STOP input is
 edge-triggered: the first accepted rising edge wins.
 
