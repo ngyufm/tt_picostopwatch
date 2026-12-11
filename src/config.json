@@ -35,6 +35,23 @@
   "//": "resizing/removing ring cells, which would change (or break) the ring periods.",
   "RSZ_DONT_TOUCH_RX": "ringosc",
 
+  "//": "EXTRA_EXCLUDED_CELLS - stopwatch: without this the resizer picked dlyb_1 delay cells",
+  "//": "(~4.6 ns at ss/125C) as input and fanout buffers, causing setup/recovery violations.",
+  "EXTRA_EXCLUDED_CELLS": [
+    "gf180mcu_fd_sc_mcu7t5v0__dlya_1",
+    "gf180mcu_fd_sc_mcu7t5v0__dlya_2",
+    "gf180mcu_fd_sc_mcu7t5v0__dlya_4",
+    "gf180mcu_fd_sc_mcu7t5v0__dlyb_1",
+    "gf180mcu_fd_sc_mcu7t5v0__dlyb_2",
+    "gf180mcu_fd_sc_mcu7t5v0__dlyb_4",
+    "gf180mcu_fd_sc_mcu7t5v0__dlyc_1",
+    "gf180mcu_fd_sc_mcu7t5v0__dlyc_2",
+    "gf180mcu_fd_sc_mcu7t5v0__dlyc_4",
+    "gf180mcu_fd_sc_mcu7t5v0__dlyd_1",
+    "gf180mcu_fd_sc_mcu7t5v0__dlyd_2",
+    "gf180mcu_fd_sc_mcu7t5v0__dlyd_4"
+  ],
+
   "//": "If you need a custom clock configuration, read the following documentation first:",
   "//": "https://tinytapeout.com/faq/#how-can-i-map-an-additional-external-clock-to-one-of-the-gpios",
   "CLOCK_PORT": "clk",

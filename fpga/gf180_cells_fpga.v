@@ -80,8 +80,10 @@ module gf180mcu_fd_sc_mcu7t5v0__mux4_1 (input wire I0, input wire I1, input wire
 endmodule
 
 // Sensor-ring cells (src/sns_ring.v). On the FPGA they only need to oscillate.
-module gf180mcu_fd_sc_mcu7t5v0__dlyd_1 (input wire I, output wire Z);
-  fpga_delay #(.N(6)) d (.a(I), .y(Z));
+module gf180mcu_fd_sc_mcu7t5v0__xor2_1 (input wire A1, input wire A2, output wire Z);
+  (* keep *) wire g;
+  (* keep *) LUT2 #(.INIT(4'b0110)) u (.I0(A1), .I1(A2), .F(g));
+  fpga_delay #(.N(1)) d (.a(g), .y(Z));
 endmodule
 
 module gf180mcu_fd_sc_mcu7t5v0__mux2_1 (input wire I0, input wire I1, input wire S, output wire Z);

@@ -85,7 +85,8 @@ async def reset(dut, trim=0, cal=0):
 async def read_byte(dut, pins, sel):
     pins.sel = sel
     pins.apply()
-    await Timer(1, unit="ns")  # readout mux is combinational
+    await ClockCycles(dut.clk, 2)  # uo_out is registered: SEL -> flop -> pin
+    await Timer(1, unit="ns")
     return int(dut.uo_out.value)
 
 
@@ -346,7 +347,7 @@ async def test_start_only_keeps_running_until_arm(dut):
 # Add-ons: SPI registers, CAL window length, sensor rings, ring monitor
 # ----------------------------------------------------------------------------
 
-T_SNS_NS = [3.562, 7.138, 17.482, 5.682]  # sensor ring periods in gf180_cells_sim.v
+T_SNS_NS = [3.562, 7.138, 7.082, 5.682]  # sensor ring periods in gf180_cells_sim.v
 
 
 @cocotb.test()

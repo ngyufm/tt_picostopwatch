@@ -99,7 +99,7 @@ as the measurement.
 | ui[1]     | STOP: rising edge starts the fast ring |
 | ui[2]     | ARM: 1 = clear everything and hold; 1→0 = armed, ready for START/STOP |
 | ui[4:3]   | TRIM: slow-ring tap (change only while ARM=1) |
-| ui[7:5]   | SEL: which result byte appears on uo_out |
+| ui[7:5]   | SEL: which result byte appears on uo_out (registered: valid 2 clk cycles after SEL changes) |
 | uo[7:0]   | Selected result byte |
 | uio[0]    | DONE (output): measurement or calibration finished |
 | uio[1]    | CAL (input): 1 = calibration mode (change only while ARM=1) |
@@ -148,8 +148,8 @@ Like TRIM and CAL, change CFG/SNS only while ARM=1. CAL_SPI and SNS_EN are latch
 
 ### Sensor rings (on-die temperature and supply)
 
-Four extra ring oscillators built from different cells: 0 = inverters, 1 = NOR4, 2 = delay cells (dlyd) +
-inverters, 3 = mux2 + inverters. All of them slow down by ~0.24 %/°C, and they speed up by ~0.03 %/mV at
+Four extra ring oscillators built from different cells: 0 = inverters, 1 = NOR4, 2 = XOR2, 3 = mux2 +
+inverters. All of them slow down by ~0.24 %/°C, and they speed up by ~0.03 %/mV at
 3.3 V, but the ratio between the two effects differs slightly between cell types. Counting two different
 rings over the same window gives two equations in (ΔT, ΔV).
 
@@ -159,7 +159,7 @@ ARM 1→0, wait for DONE). The "fast" counter (bytes 0–2) then holds ring A's 
 
 ngspice sweeps (GF180 models, typical/ss/ff corners, −20…85 °C) give roughly 5–9 m°C of temperature error per
 1 ppm of count noise for the best pairs. The best partner for the inverter ring depends on the process corner
-(NOR4 at tt/ff, delay cell at ss), which is why there are several. Calibrate the coefficients on your own chip
+(NOR4 at tt/ff, mux2 at ss), which is why there are several. Calibrate the coefficients on your own chip
 (vary temperature at a fixed supply, then the supply at a fixed temperature). The supply must be very stable:
 at 3.3 V, 1 mV looks like ~0.14 °C.
 

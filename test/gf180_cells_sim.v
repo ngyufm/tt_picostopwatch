@@ -14,7 +14,7 @@
  * Expected periods (period = sum of rise+fall delays round the loop):
  *   fast ring : nand 0.442 + 7*inv 0.39 + inv 0.39 + mux 1.885 = 5.447 ns
  *   slow ring : trim0 +0.052 / trim1 +0.147 / trim2 +0.308 / trim3 +0.447 ns
- *   sensor rings (sns_ring.v): inv 3.562, nor4 7.138, dlyd 17.482, mux2 5.682 ns
+ *   sensor rings (sns_ring.v): inv 3.562, nor4 7.138, xor2 7.082, mux2 5.682 ns
  */
 
 `timescale 1ns / 1ps
@@ -54,9 +54,9 @@ module gf180mcu_fd_sc_mcu7t5v0__mux4_1 (input wire I0, input wire I1, input wire
 endmodule
 
 // Sensor-ring cells (src/sns_ring.v). Delays scaled from the ngspice ring
-// sweeps (C:\Users\Joel\eda\ringsim): dlyd+inv ring 17.5 ns, mux2+inv 5.7 ns.
-module gf180mcu_fd_sc_mcu7t5v0__dlyd_1 (input wire I, output wire Z);
-  assign #(1.950, 1.920) Z = I;
+// sweeps (C:\Users\Joel\eda\ringsim), scaled like inv_1 above.
+module gf180mcu_fd_sc_mcu7t5v0__xor2_1 (input wire A1, input wire A2, output wire Z);
+  assign #(0.420, 0.410) Z = A1 ^ A2;
 endmodule
 
 module gf180mcu_fd_sc_mcu7t5v0__mux2_1 (input wire I0, input wire I1, input wire S, output wire Z);

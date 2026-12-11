@@ -25,7 +25,7 @@
  *   - SPI configuration registers (uio[2..5]): trim override, CAL from SPI,
  *     CAL window length 2^10..2^20, sensor / monitor control, readback of
  *     every register and of the 8 result bytes.
- *   - Sensor ring bank: 4 rings of different cell types (inv, nor4, dlyd,
+ *   - Sensor ring bank: 4 rings of different cell types (inv, nor4, xor2,
  *     mux2). In sensor-CAL mode the two counters count sensor rings A and B
  *     (instead of the TDC rings) over the CAL window -> on-die temperature
  *     and supply estimate.
@@ -79,6 +79,21 @@ module tt_um_ngyufm_stopwatch (
   wire       mon_out;              // -> uio[6]
 
   // ------------------------------------------------------------------
+  // Reset synchroniser: rst_n asserts asynchronously, but is released
+  // synchronously to clk, so the large clk-domain reset tree always has a
+  // full clock period (no recovery/removal violations).
+  // ------------------------------------------------------------------
+  reg rst_s1, rst_n_s;
+  always @(posedge clk or negedge rst_n)
+    if (!rst_n) begin
+      rst_s1  <= 1'b0;
+      rst_n_s <= 1'b0;
+    end else begin
+      rst_s1  <= 1'b1;
+      rst_n_s <= rst_s1;
+    end
+
+  // ------------------------------------------------------------------
   // SPI configuration registers (clk domain)
   //   0x00 CFG : [1:0] TRIM_SPI  [2] TRIM_SRC (1 = use TRIM_SPI)
   //              [3] CAL_SPI (OR'd with the CAL pin)  [7:4] CALW
@@ -97,8 +112,8 @@ module tt_um_ngyufm_stopwatch (
   reg [7:0] r_cfg;
   reg [6:0] r_mon;  // {MON_DIV, MON_SRC}
   reg [4:0] r_sns;
-  always @(posedge clk or negedge rst_n)
-    if (!rst_n) begin
+  always @(posedge clk or negedge rst_n_s)
+    if (!rst_n_s) begin
       r_cfg <= 8'h60;
       r_mon <= 7'h00;
       r_sns <= 5'h04;  // A = inv ring, B = nor4 ring, sensor mode off
@@ -121,7 +136,7 @@ module tt_um_ngyufm_stopwatch (
   wire       sns_en   = r_sns[4];
 
   spi_slave u_spi (
-      .clk(clk), .rst_n(rst_n),
+      .clk(clk), .rst_n(rst_n_s),
       .cs_n_in(spi_cs_n), .sck_in(spi_sck), .mosi_in(spi_mosi), .miso(spi_miso),
       .wr_en(spi_wr), .addr(spi_addr), .wr_data(spi_wdata), .rd_data(spi_rdata)
   );
@@ -132,9 +147,9 @@ module tt_um_ngyufm_stopwatch (
   wire arm_s, cal_s, tdc_done_s;
   wire tdc_done_raw;  // from the ring domain (see below)
 
-  sync2 u_sync_arm  (.clk(clk), .rst_n(rst_n), .d(arm_in),       .q(arm_s));
-  sync2 u_sync_cal  (.clk(clk), .rst_n(rst_n), .d(cal_in),       .q(cal_s));
-  sync2 u_sync_done (.clk(clk), .rst_n(rst_n), .d(tdc_done_raw), .q(tdc_done_s));
+  sync2 u_sync_arm  (.clk(clk), .rst_n(rst_n_s), .d(arm_in),       .q(arm_s));
+  sync2 u_sync_cal  (.clk(clk), .rst_n(rst_n_s), .d(cal_in),       .q(cal_s));
+  sync2 u_sync_done (.clk(clk), .rst_n(rst_n_s), .d(tdc_done_raw), .q(tdc_done_s));
 
   // ring_rst_n: glitch-free (it is a flop) async reset for the ring domain.
   //             It drives a large reset tree, so it is NOT used as data in the
@@ -149,8 +164,8 @@ module tt_um_ngyufm_stopwatch (
   reg armed_q;
   reg mode_cal;
   reg mode_sns;
-  always @(posedge clk or negedge rst_n)
-    if (!rst_n) begin
+  always @(posedge clk or negedge rst_n_s)
+    if (!rst_n_s) begin
       ring_rst_n <= 1'b0;
       arm_d      <= 1'b1;
       armed_q    <= 1'b0;
@@ -178,8 +193,8 @@ module tt_um_ngyufm_stopwatch (
   reg              cal_done;
   wire [10:0]      cal_hi  = cal_cnt[20:10];
   wire             cal_bit = cal_hi[calw];
-  always @(posedge clk or negedge rst_n)
-    if (!rst_n) begin
+  always @(posedge clk or negedge rst_n_s)
+    if (!rst_n_s) begin
       cal_cnt  <= 0;
       cal_run  <= 1'b0;
       cal_done <= 1'b0;
@@ -196,8 +211,8 @@ module tt_um_ngyufm_stopwatch (
   // TDC done: one more flop after the synchroniser gives the ripple counters
   // >= 40 ns to settle after the rings stop.
   reg tdc_done_q;
-  always @(posedge clk or negedge rst_n)
-    if (!rst_n) tdc_done_q <= 1'b0;
+  always @(posedge clk or negedge rst_n_s)
+    if (!rst_n_s) tdc_done_q <= 1'b0;
     else tdc_done_q <= tdc_done_s & armed_q & ~mode_cal;
 
   wire done = mode_cal ? cal_done : tdc_done_q;
@@ -299,8 +314,8 @@ module tt_um_ngyufm_stopwatch (
   // Ring monitor: selected ring / 2^(MON_DIV+1) on uio[6]
   // ------------------------------------------------------------------
   reg mon_rst_n;
-  always @(posedge clk or negedge rst_n)
-    if (!rst_n) mon_rst_n <= 1'b0;
+  always @(posedge clk or negedge rst_n_s)
+    if (!rst_n_s) mon_rst_n <= 1'b0;
     else mon_rst_n <= (mon_src != 3'd0);
 
   reg mon_tap;
@@ -360,7 +375,15 @@ module tt_um_ngyufm_stopwatch (
     endcase
   end
 
-  assign uo_out  = rb[sel];
+  // Registered parallel readout: SEL (async pin) -> flop -> uo_out. Adds one
+  // clk cycle of latency but makes the pin-to-pin path synchronous (the
+  // combinational SEL -> uo_out path broke the 4 ns + 4 ns IO budget at ss).
+  reg [7:0] uo_q;
+  always @(posedge clk or negedge rst_n_s)
+    if (!rst_n_s) uo_q <= 8'h00;
+    else uo_q <= rb[sel];
+
+  assign uo_out  = uo_q;
   //               [7]   [6]      [5]       [4:1] inputs  [0]
   assign uio_out = {1'b0, mon_out, spi_miso, 4'b0000,     done};
   assign uio_oe  = 8'b0110_0001;  // DONE, MISO, MON are outputs

@@ -17,8 +17,11 @@
  *
  *   TYPE 0  inv    : NAND2 + 8 x inv_1              reference ring
  *   TYPE 1  nor4   : NAND2 + 8 x nor4_1             best partner at tt / ff
- *   TYPE 2  dlyd   : NAND2 + 4 x (dlyd_1 + inv_1)   best partner at ss
- *   TYPE 3  mux2   : NAND2 + 4 x (mux2_1 + inv_1)   hedge (pass-gate path)
+ *   TYPE 2  xor2   : NAND2 + 8 x xor2_1 (A2 = 1)    consistent hedge at all corners
+ *   TYPE 3  mux2   : NAND2 + 4 x (mux2_1 + inv_1)   best partner at ss
+ *
+ * (A delay-cell ring was dropped: the dly* cells are excluded from the flow
+ * because the resizer used them as 4.6 ns "buffers".)
  *
  * Inversions round each loop are odd (9 or 5), so the loop oscillates when
  * en=1 and settles with n0=1 / tap=0 when en=0.
@@ -36,7 +39,7 @@ module sns_ring #(
     output wire tap   // buffered output, rest = 0
 );
 
-  localparam N_NODES = 9;  // n0..n8 (TYPE 0/1: 8 stages, TYPE 2/3: 8 cells)
+  localparam N_NODES = 9;  // n0..n8 (8 cells after the enable NAND)
 
   (* keep *) wire [N_NODES-1:0] ringosc_n;
 
@@ -59,11 +62,12 @@ module sns_ring #(
             .A4(1'b0),
             .ZN(ringosc_n[i+1])
         );
-      end else if (TYPE == 2 && (i % 2 == 0)) begin : g_dly
+      end else if (TYPE == 2) begin : g_xor
         (* keep, dont_touch = "true" *)
-        gf180mcu_fd_sc_mcu7t5v0__dlyd_1 ringosc_c (
-            .I(ringosc_n[i]),
-            .Z(ringosc_n[i+1])
+        gf180mcu_fd_sc_mcu7t5v0__xor2_1 ringosc_c (
+            .A1(ringosc_n[i]),
+            .A2(1'b1),
+            .Z (ringosc_n[i+1])
         );
       end else if (TYPE == 3 && (i % 2 == 0)) begin : g_mux
         (* keep, dont_touch = "true" *)
