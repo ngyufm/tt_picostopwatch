@@ -117,6 +117,8 @@ module tt_um_ngyufm_stopwatch (
   //              [7:4] TX_W: TX pulse width = 2^TX_W clk cycles
   //   0x04 BLANK: STOP is ignored until BLANK * unit clk cycles after START
   //              (TX mode: after the TX edge). 0 = no blanking.
+  //   0x05 TRIMF: [1:0] fast-ring trim (0 inv = reference, 1 nand2, 2 nor2,
+  //              3 nor3). Lets you compensate wiring mismatch between the rings.
   // ------------------------------------------------------------------
   wire       spi_wr;
   wire [6:0] spi_addr;
@@ -128,6 +130,7 @@ module tt_um_ngyufm_stopwatch (
   reg [4:0] r_sns;
   reg [7:0] r_txc;
   reg [7:0] r_blank;
+  reg [1:0] r_trimf;
   always @(posedge clk or negedge rst_n_s)
     if (!rst_n_s) begin
       r_cfg   <= 8'h60;
@@ -135,6 +138,7 @@ module tt_um_ngyufm_stopwatch (
       r_sns   <= 5'h04;  // A = inv ring, B = nor4 ring, sensor mode off
       r_txc   <= 8'h00;
       r_blank <= 8'h00;
+      r_trimf <= 2'd0;
     end else if (spi_wr) begin
       case (spi_addr)
         7'h00: r_cfg   <= spi_wdata;
@@ -144,11 +148,13 @@ module tt_um_ngyufm_stopwatch (
         7'h02: r_sns   <= spi_wdata[4:0];
         7'h03: r_txc   <= spi_wdata;
         7'h04: r_blank <= spi_wdata;
+        7'h05: r_trimf <= spi_wdata[1:0];
         default: ;
       endcase
     end
 
-  wire [1:0] trim     = r_cfg[2] ? r_cfg[1:0] : trim_pin;
+  wire [1:0] trim     = r_cfg[2] ? r_cfg[1:0] : trim_pin;  // slow ring
+  wire [1:0] trim_f   = r_trimf;                            // fast ring
   wire       cal_spi  = r_cfg[3];
   wire [3:0] calw     = (r_cfg[7:4] > 4'd10) ? 4'd10 : r_cfg[7:4];
   wire [2:0] mon_src  = r_mon[2:0];
@@ -242,7 +248,16 @@ module tt_um_ngyufm_stopwatch (
   wire [10:0]      cal_hi  = cal_cnt[20:10];
   wire             cal_bit = cal_hi[calw];
   wire             cnt_ovf = cal_cnt[CALC_W-1];
-  wire             cnt_en  = ~stop_s & ~cnt_ovf & (mode_tx | start_s);
+
+  // Increment enable, registered (cnt_inc_q) so that the mode / START / STOP
+  // decoding is not in front of the 22-bit counter's next-state logic (that
+  // path failed setup at ss/125C). Everything therefore starts and stops one
+  // cycle later, which only shifts the coarse count by a constant.
+  reg  cnt_inc_q;
+  wire cnt_inc      = cnt_inc_q & ~cnt_ovf;
+  wire cal_done_set = cal_bit & (cal_cnt[3:0] == 4'hF);
+  wire cnt_inc_d    = mode_cal ? ~cal_done & ~(cnt_inc & cal_done_set)
+                               : ~stop_s & (mode_tx | start_s);
 
   // TX pulse: high while count < 2^TX_W
   wire [15:0] tx_hmask;  // bit i set when i >= TX_W
@@ -274,22 +289,27 @@ module tt_um_ngyufm_stopwatch (
       cal_done    <= 1'b0;
       tx_q        <= 1'b0;
       stop_open_q <= 1'b0;
+      cnt_inc_q   <= 1'b0;
     end else if (!armed_q) begin
       cal_cnt     <= 0;
       cal_run     <= 1'b0;
       cal_done    <= 1'b0;
       tx_q        <= 1'b0;
       stop_open_q <= 1'b0;
-    end else if (mode_cal) begin
-      if (!cal_done) begin
-        cal_cnt  <= cal_cnt + 1'b1;
-        cal_run  <= ~cal_bit;
-        cal_done <= cal_bit & (cal_cnt[3:0] == 4'hF);
-      end
+      cnt_inc_q   <= 1'b0;
     end else begin
-      if (cnt_en) cal_cnt <= cal_cnt + 1'b1;
-      tx_q <= mode_tx & tx_on & ~stop_s;  // an accepted echo ends the pulse early
-      if ((mode_tx | start_s) & blank_over) stop_open_q <= 1'b1;
+      cnt_inc_q <= cnt_inc_d;
+      if (cnt_inc) cal_cnt <= cal_cnt + 1'b1;
+      if (mode_cal) begin
+        if (cnt_inc) begin
+          cal_run <= ~cal_bit;
+          if (cal_done_set) cal_done <= 1'b1;
+        end
+      end else begin
+        // an accepted echo (or counter overflow) ends the pulse early
+        tx_q <= mode_tx & tx_on & cnt_inc & ~stop_s;
+        if ((mode_tx | start_s) & blank_over) stop_open_q <= 1'b1;
+      end
     end
 
   // STOP enable for the ring domain: a flop (or a static config bit), so
@@ -339,7 +359,7 @@ module tt_um_ngyufm_stopwatch (
   wire en_fast = (stop_seen  & ~halt) | cal_tdc;
 
   tdc_ring #(.SLOW(1)) u_ring_slow (.en(en_slow), .trim(trim), .tap(slow_tap));
-  tdc_ring #(.SLOW(0)) u_ring_fast (.en(en_fast), .trim(trim), .tap(fast_tap));
+  tdc_ring #(.SLOW(0)) u_ring_fast (.en(en_fast), .trim(trim_f), .tap(fast_tap));
 
   // ------------------------------------------------------------------
   // Sensor ring bank (temperature / supply)
@@ -460,7 +480,7 @@ module tt_um_ngyufm_stopwatch (
                         2'b00};
 
   // SPI register map (read)
-  //   0x00..0x04 configuration registers
+  //   0x00..0x05 configuration registers
   //   0x07       VERSION
   //   0x08..0x0F the 8 result bytes (same order as SEL 0..7)
   //   0x10..0x12 coarse counter (CAL mode: window counter), 0x13 status2
@@ -471,6 +491,7 @@ module tt_um_ngyufm_stopwatch (
       7'h02:      spi_rdata = {3'b000, r_sns};
       7'h03:      spi_rdata = r_txc;
       7'h04:      spi_rdata = r_blank;
+      7'h05:      spi_rdata = {6'd0, r_trimf};
       7'h07:      spi_rdata = VERSION;
       7'b0001???: spi_rdata = rb[spi_addr[2:0]];
       7'h10:      spi_rdata = cal_cnt[7:0];

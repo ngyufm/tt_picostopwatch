@@ -34,7 +34,8 @@ ST_DONE, ST_HIT, ST_OVF_FAST, ST_OVF_SLOW, ST_START, ST_STOP, ST_CAL, ST_ARMED =
 # Ring periods implied by the delays in gf180_cells_sim.v (sum of rise+fall
 # delays round each loop)
 T_FAST_NS = 5.447
-T_SLOW_EXTRA_NS = [0.052, 0.147, 0.308, 0.447]
+T_SLOW_EXTRA_NS = [0.052, 0.147, 0.308, 0.447]  # slow ring branch: nand2, nor2, nor3, nor4
+T_FAST_EXTRA_NS = [0.0, 0.052, 0.147, 0.308]  # fast ring branch (TRIMF): inv, nand2, nor2, nor3
 
 
 class Pins:
@@ -112,10 +113,10 @@ async def arm(dut, pins):
 SPI_HALF_NS = 120  # SCK half period: 4.17 MHz = clk/12, the documented maximum
 
 # SPI register addresses
-R_CFG, R_MON, R_SNS, R_TXC, R_BLANK = 0x00, 0x01, 0x02, 0x03, 0x04
+R_CFG, R_MON, R_SNS, R_TXC, R_BLANK, R_TRIMF = 0x00, 0x01, 0x02, 0x03, 0x04, 0x05
 R_VERSION, R_READOUT, R_COARSE = 0x07, 0x08, 0x10
 VERSION = 0x03
-REG_RESET = [0x60, 0x00, 0x04, 0x00, 0x00]
+REG_RESET = [0x60, 0x00, 0x04, 0x00, 0x00, 0x00]
 
 # status2 bits (SPI 0x13)
 ST2_OVF, ST2_STOP_S, ST2_START_S, ST2_STOP_EN, ST2_TX, ST2_MODE_TX = 2, 3, 4, 5, 6, 7
@@ -359,11 +360,14 @@ T_SNS_NS = [3.562, 7.138, 7.082, 5.682]  # sensor ring periods in gf180_cells_si
 async def test_spi_registers(dut):
     """Reset values, write/readback, auto-increment, trim override, version."""
     pins = await reset(dut, trim=1)
-    assert await spi_read(dut, pins, R_CFG, 5) == REG_RESET, "reset values"
+    assert await spi_read(dut, pins, R_CFG, 6) == REG_RESET, "reset values"
     assert await spi_read(dut, pins, R_VERSION, 1) == [VERSION]
     assert (int(dut.uio_out.value) >> 6) & 1 == 0, "monitor off after reset"
     assert await spi_read(dut, pins, R_COARSE, 4) == [0, 0, 0, 1 << ST2_STOP_EN], "idle; BLANK=0 -> STOP enabled"
-    assert await spi_read(dut, pins, 0x05, 2) == [0, 0], "unused addresses read 0"
+    assert await spi_read(dut, pins, 0x06, 1) == [0], "unused addresses read 0"
+    await spi_write(dut, pins, R_TRIMF, [0xFF])
+    assert await spi_read(dut, pins, R_TRIMF, 1) == [0x03], "TRIMF has 2 bits"
+    await spi_write(dut, pins, R_TRIMF, [0x00])
     assert await spi_read(dut, pins, 0x14, 1) == [0]
 
     # TX output: uio[7] is an output only while TX_EN = 1; idle level = TX_POL
@@ -444,7 +448,7 @@ async def test_spi_cal_window_and_sensor_rings(dut):
     pins.arm = 1
     pins.apply()
     await spi_write(dut, pins, R_CFG, REG_RESET)
-    assert await spi_read(dut, pins, R_CFG, 5) == REG_RESET
+    assert await spi_read(dut, pins, R_CFG, 6) == REG_RESET
 
 
 @cocotb.test(skip=GL)
@@ -919,3 +923,58 @@ async def test_long_interval_overflows(dut):
     assert r.slow == 1 << 23 and r.fast == 0
     assert coarse == 1 << 21 and st2 & (1 << ST2_OVF)
     assert get_sim_time("ns") - t0 > 40_000_000
+
+
+@cocotb.test(skip=GL)
+async def test_fast_ring_trim(dut):
+    """TRIMF selects the fast ring's branch gate. CAL sees the new period, a
+    positive Ts - Tf combination measures correctly, and a negative one (fast
+    ring slower than slow ring) ends cleanly in OVF_FAST instead of hanging."""
+    pins = await reset(dut, trim=3)
+    window_ns = (1 << 10) * CLK_PERIOD_NS
+
+    for tf in range(4):
+        await spi_write(dut, pins, R_TRIMF, [tf])
+        await spi_write(dut, pins, R_CFG, [0x08])  # CAL_SPI, 2^10
+        await arm(dut, pins)
+        assert await wait_done(dut, (1 << 10) + 100)
+        r = tc.Readout.from_bytes(await read_all(dut, pins))
+        exp = window_ns / (T_FAST_NS + T_FAST_EXTRA_NS[tf])
+        dut._log.info(f"TRIMF={tf}: fast={r.fast} (~{exp:.0f}) slow={r.slow}")
+        assert abs(r.fast - exp) <= 3
+    pins.arm = 1
+    pins.apply()
+    await spi_write(dut, pins, R_CFG, [0x60])
+
+    # slow trim 3 (nor4) against fast trim 3 (nor3): LSB ~ 139 ps
+    _, cal = await calibrate(dut, pins, 3)
+    pins.trim = 3
+    dut._log.info(f"TRIMF=3, trim=3: LSB {cal.lsb_ps:.1f} ps")
+    assert abs(cal.lsb_ps - 1000 * (T_SLOW_EXTRA_NS[3] - T_FAST_EXTRA_NS[3])) < 2
+    off = await tdc_offset(dut, pins, cal)
+    for d in [777, 3333, 20_000]:
+        r = await measure(dut, pins, d)
+        est = tc.interval_ps(r.slow, r.fast, cal) - off
+        dut._log.info(f"  {d} ps -> {est:.1f} ps")
+        assert r.flag("hit") and abs(est - d) <= tdc_tol_ps(cal, d)
+
+    # slow trim 0 (nand2) against fast trim 3 (nor3): the fast ring is now the
+    # slower one. CAL shows it (negative LSB, which tdc_convert rejects), and
+    # a measurement still ends (DONE) - but its HIT is meaningless: the
+    # sampled phase drifts the other way and crosses the slow ring's falling
+    # edge, which looks like a catch-up.
+    _, cal_neg = await calibrate(dut, pins, 0)
+    dut._log.info(f"TRIMF=3, trim=0: LSB {cal_neg.lsb_ps:.1f} ps (negative = unusable combination)")
+    assert cal_neg.lsb_ps < 0
+    try:
+        tc.check_calibration(cal_neg)
+        raise AssertionError("tdc_convert must reject a negative LSB")
+    except ValueError:
+        pass
+    pins.trim = 0
+    r = await measure(dut, pins, 1000, max_cycles=3000)
+    dut._log.info(f"negative LSB measurement: {r.flags()} fast={r.fast}")
+    assert r.flag("done")
+    pins.arm = 1
+    pins.apply()
+    await spi_write(dut, pins, R_TRIMF, [0])

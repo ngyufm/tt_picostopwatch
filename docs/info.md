@@ -144,12 +144,13 @@ CS_n, SCK and MOSI are oversampled by `clk`, so `clk` must be running.
 | 0x02      | SNS      | [1:0] SNS_A, [3:2] SNS_B, [4] SNS_EN. Reset 0x04 (A = inv, B = nor4, off) |
 | 0x03      | TXC      | [0] TX_EN (pulse/echo mode, uio[7] = TX output), [1] TX_POL (1 = idle high, pulse low), [3:2] BLANK_UNIT: 1 / 16 / 256 / 4096 clk, [7:4] TX_W: TX pulse = 2^TX_W clk. Reset 0x00 |
 | 0x04      | BLANK    | STOP ignored until BLANK × unit clk cycles after START (TX mode: after the TX edge); 0 = off. Reset 0x00 |
+| 0x05      | TRIMF    | [1:0] fast-ring trim: 0 inv (default, the reference), 1 nand2, 2 nor2, 3 nor3. Reset 0x00 |
 | 0x07      | VERSION  | 0x03 (read only) |
 | 0x08–0x0F | RESULT   | the 8 result bytes, same order as SEL 0–7 (read only) |
 | 0x10–0x12 | COARSE   | coarse clk counter [7:0] [15:8] [21:16] (CAL mode: the window counter, 2^N + 16 when done) |
 | 0x13      | STATUS2  | bit2 coarse overflow (≥ 2^21 clk), bit3 STOP seen (synchronised), bit4 START seen (synchronised), bit5 STOP enabled (blanking over), bit6 TX pulse active, bit7 TX mode |
 
-Like TRIM and CAL, change CFG/SNS/TXC/BLANK only while ARM=1. CAL_SPI, SNS_EN and TX_EN are latched while ARM is
+Like TRIM and CAL, change CFG/SNS/TXC/BLANK/TRIMF only while ARM=1. CAL_SPI, SNS_EN and TX_EN are latched while ARM is
 high. CAL wins over TX_EN.
 
 ### Sensor rings (on-die temperature and supply)
@@ -190,7 +191,7 @@ With TX_EN=1 the chip makes its own START: after ARM 1→0 it drives a pulse of 
 Anything that returns an edge on the STOP pin is timed: an echo down a cable, conduit or transducer, or a
 microcontroller that answers the TX pulse. The result is `TX edge → STOP edge` plus a fixed offset (the uio[7]
 output path and the external driver/comparator), which you calibrate once with a known delay or by looping uio[7]
-straight back to STOP. The coarse counter in this mode counts from the TX edge (`coarse = interval / Tclk + 3`
+straight back to STOP. The coarse counter in this mode counts from the TX edge (`coarse = interval / Tclk + 4`
 in simulation).
 
 If an echo arrives while the TX pulse is still high, the pulse ends early. Use STOP blanking to prevent that and
@@ -198,6 +199,20 @@ to skip transducer ringing or near reflections: with BLANK ≠ 0, STOP edges are
 cycles after the TX edge (or, without TX mode, after START). An edge right at the end of the blanking time may or
 may not be accepted. Use a clean, fast edge on STOP (an external comparator), because the STOP input is
 edge-triggered: the first accepted rising edge wins.
+
+### Ring matching and the fast-ring trim (TRIMF)
+
+The LSB is the difference of two ring periods (tens to hundreds of ps out of ~4–5 ns), so a few fF of extra
+wiring capacitance on one ring moves it by more than an LSB. Post-layout simulation (the routed RC parasitics
+in ngspice) of an earlier, freely placed layout showed the "fast" ring ~0.5–1 ns *slower* than the slow ring.
+This version keeps the placer out of a reserved region and puts both rings there in an identical pattern, and
+the fast ring got its own trim (TRIMF): slow-trim × fast-trim gives 16 combinations, with LSBs from about
+−130 to +240 ps before mismatch, so leftover mismatch in either direction can be trimmed out on the real chip.
+
+**Always check the CAL result:** the fast ring must have the *larger* CAL count (LSB = Ts − Tf > 0). If it
+doesn't, the measurement still finishes with HIT set, but the result is meaningless (the phase detector then
+triggers on the slow ring's falling edge). `sw/tdc_convert.py` refuses such a calibration. Pick the
+combination with the smallest LSB that is still comfortably positive (it drifts with temperature and supply).
 
 ## How to test
 
@@ -217,7 +232,8 @@ python sw/tdc_convert.py --cal "<8 CAL bytes>" --tdc "<8 TDC bytes>" --offset-ps
 The result is truncated: the true interval lies between the reported value and one LSB above it. Averaging many
 measurements with a jittery START/STOP phase gives finer-than-LSB results.
 
-If HIT never comes and OVF_FAST is set, the "fast" ring is not faster at that TRIM, so increase TRIM. Ring periods
+If HIT never comes and OVF_FAST is set, or the CAL counts show the fast ring is not faster, increase TRIM
+(or, over SPI, lower TRIMF). Ring periods
 drift with supply voltage and temperature (that's why it is precise, not accurate), so re-calibrate often.
 
 ## External hardware

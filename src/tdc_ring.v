@@ -21,14 +21,18 @@
  * "ringosc" so that RSZ_DONT_TOUCH_RX in src/config.json stops the OpenROAD
  * resizer from buffering, resizing or removing anything in the ring.
  *
- * Fast ring (SLOW=0): all four branches are inv_1           -> period Tf
- * Slow ring (SLOW=1): branches are progressively slower gates:
- *   trim=0 nand2_1  (~ +52 ps per period at 3.3 V typ, ~0.9 %)
- *   trim=1 nor2_1   (~ +147 ps, ~2.6 %)
- *   trim=2 nor3_1   (~ +308 ps, ~5.5 %)
- *   trim=3 nor4_1   (~ +447 ps, ~8 %)
- * Both rings use the SAME trim select on identical mux4 cells, so the mux
- * delay cancels out and only the branch gate differs between the rings.
+ * Branch gates, selected by this ring's own trim (both rings use identical
+ * mux4 cells, so the mux delay cancels and only the branch gates differ):
+ *   Slow ring (SLOW=1)          Fast ring (SLOW=0)
+ *   trim=0 nand2_1              trim=0 inv_1    (default: the reference)
+ *   trim=1 nor2_1               trim=1 nand2_1
+ *   trim=2 nor3_1               trim=2 nor2_1
+ *   trim=3 nor4_1               trim=3 nor3_1
+ * Added delay vs inv_1 (ngspice, tt 3.3 V, no wiring): nand2 ~+28 ps,
+ * nor2 ~+60, nor3 ~+157, nor4 ~+237. LSB = Ts - Tf, so the 16 combinations
+ * give LSBs from about -129 to +237 ps. Wiring mismatch between the two
+ * rings after place & route shifts all of them by the same amount; the fast
+ * trim lets you compensate in either direction.
  * Unused NAND/NOR inputs are tied to their non-controlling value.
  */
 
@@ -99,14 +103,30 @@ module tdc_ring #(
           .ZN(ringosc_br[3])
       );
     end else begin : g_ringosc_fast_br
-      genvar j;
-      for (j = 0; j < 4; j = j + 1) begin : g_br
-        (* keep, dont_touch = "true" *)
-        gf180mcu_fd_sc_mcu7t5v0__inv_1 ringosc_fbr (
-            .I (ringosc_n[N_INV]),
-            .ZN(ringosc_br[j])
-        );
-      end
+      (* keep, dont_touch = "true" *)
+      gf180mcu_fd_sc_mcu7t5v0__inv_1 ringosc_br0 (
+          .I (ringosc_n[N_INV]),
+          .ZN(ringosc_br[0])
+      );
+      (* keep, dont_touch = "true" *)
+      gf180mcu_fd_sc_mcu7t5v0__nand2_1 ringosc_br1 (
+          .A1(ringosc_n[N_INV]),
+          .A2(1'b1),
+          .ZN(ringosc_br[1])
+      );
+      (* keep, dont_touch = "true" *)
+      gf180mcu_fd_sc_mcu7t5v0__nor2_1 ringosc_br2 (
+          .A1(ringosc_n[N_INV]),
+          .A2(1'b0),
+          .ZN(ringosc_br[2])
+      );
+      (* keep, dont_touch = "true" *)
+      gf180mcu_fd_sc_mcu7t5v0__nor3_1 ringosc_br3 (
+          .A1(ringosc_n[N_INV]),
+          .A2(1'b0),
+          .A3(1'b0),
+          .ZN(ringosc_br[3])
+      );
     end
   endgenerate
 

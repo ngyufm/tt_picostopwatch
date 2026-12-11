@@ -114,6 +114,20 @@ def calibrate(n_slow: int, n_fast: int, clk_hz: float = DEFAULT_CLK_HZ,
     return Calibration(t_slow_ps=window_ps / n_slow, t_fast_ps=window_ps / n_fast)
 
 
+def check_calibration(cal: Calibration) -> None:
+    """Raise ValueError if this trim combination cannot measure.
+
+    The 'fast' ring must really be faster (LSB > 0). If wiring mismatch makes
+    it slower, the phase detector still reports a HIT (the sampled phase
+    drifts the other way and crosses the slow ring's falling edge), but the
+    result is meaningless - so it must be caught here, from the CAL counts.
+    """
+    if cal.lsb_ps <= 0:
+        raise ValueError(
+            f"LSB = {cal.lsb_ps:.1f} ps: the fast ring is not faster than the slow ring at this "
+            "trim combination - increase the slow trim (TRIM) or decrease the fast trim (TRIMF)")
+
+
 def interval_ps(n_slow: int, n_fast: int, cal: Calibration, offset_ps: float = 0.0) -> float:
     """START->STOP interval from TDC-mode lap counts."""
     return n_slow * cal.t_slow_ps - n_fast * cal.t_fast_ps - offset_ps
@@ -154,8 +168,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"T_fast = {cal.t_fast_ps:9.2f} ps  ({1e6 / cal.t_fast_ps:7.2f} MHz)")
     print(f"LSB    = {cal.lsb_ps:9.2f} ps  ({100 * cal.lsb_ps / cal.t_slow_ps:.2f} % difference, "
           f"<= {cal.max_laps:.0f} laps per period)")
-    if cal.lsb_ps <= 0:
-        print("error: the 'fast' ring is not faster - try a larger trim value", file=sys.stderr)
+    try:
+        check_calibration(cal)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
         return 1
 
     readings = [Readout.from_bytes(_parse_bytes(t)) for t in a.tdc]
